@@ -1,0 +1,365 @@
+# -*- coding: utf-8 -*-
+"""
+ArgonNitrgonReflectionCoefficient
+Created on Wed Apr 29 22:42:06 2026
+
+@author: dptro
+"""
+
+
+# This Code goes through several flow rates and determines the pressure at a varity of mass flow rates 
+# Sweeps. It takes a varity of pressures and gas flow mixtures and powers 
+# takes spectra at each locations
+
+
+# Import ControlFunctions.py and libraries 
+import ControlFunctions as ConF
+import time
+import serial 
+import json
+import numpy as np
+import pathlib
+import InitializePa as PA
+import pandas as pd
+from datetime import datetime
+import uuid
+import os
+from pathlib import Path
+import matplotlib.pyplot as plt
+
+
+#%% Input values
+Pressures = [1.5] # Torr
+FlowRate = 80 # SCCM
+NitrogenPercent = np.linspace(0,12,13) # Percent
+Powers = [30,35,40,45,50,55,60,65,70,75,80]# W
+Freqs = [2420] # MHz
+IntegrationTime = 30000 # microseconds
+timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+folder = Path(f"Data/OES_Pressure{Pressures}_{timestamp}")
+SpectraFolder = os.path.join(folder,'Spectra')
+os.makedirs(SpectraFolder, exist_ok=True)
+# Output -- filename contatining three columns  [Flow Rate] [Valve position] [Pressure] [STD]
+OutputInfo = """
+This file takes in an saves all the data from OES data for a varity of power/pressures and saves it also can sweep through nitrgeon concentrations 
+at a set massflow 
+"""
+
+print(f'Is {Pressures} Torr the correct Pressure?')
+print('Press any key to continue')
+input()
+####################################End Inputs########################################
+ArgonPercent = 100 - NitrogenPercent
+#%% Database Structuring
+# Create Header dictionary 
+run_id = str(uuid.uuid4())[:8]
+
+HeaderData = {
+    "run_id": run_id,
+    "timestamp_start": datetime.now().isoformat(),
+
+    "chamber": "MiniChamberv1",
+    "pa_number": "Rev 4.4.1",
+
+    "gas": {
+        "gas_1": "Argon",
+        "gas_2": "Nitrogen",
+        "gas_3": None,
+        "gas_4": None
+    },
+
+    "experiment_description": (
+        "Reflection coefficient data from PA microwave chamber "
+        "at varying pressure and flow conditions. Measures forward, "
+        "reverse, and delivered power."
+    ),
+
+    "parameters": {
+        "powers": Powers,
+        "frequencies": Freqs,
+        "Mass_Flow_Rate":FlowRate,
+        "Nitrogen_Percent": NitrogenPercent,
+        "Argon_Perccent":ArgonPercent
+    },
+
+    "notes": OutputInfo.strip()
+}
+
+
+#%% Connection to equipment
+
+
+
+print('Attempting to connect to ports...')
+## Connect to Alicat MFCs 
+AlicatData,AlicatCOM = ConF.FindMFCs()
+print(len(AlicatData),'Alicat Mass Flow Controllers Found')
+AlicatSer = serial.Serial(
+                port=AlicatData[0]['port'],
+                baudrate=19200,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=1
+            )
+Ar = None
+N2 = None
+for device in AlicatData:
+    if device["gas"].lower() == "ar":
+        Ar = device["address"]
+    if device["gas"].lower() == "n2":
+        N2 = device["address"]
+print('Argon Address ',Ar,'Nitrogen Address ',N2)
+
+
+# Connect to MKS pressure controller 
+MKS_port = ConF.find_mks_port(baudrate=9600) ## This doesnt seem to work at the moment
+
+
+print('The MKS Pressure Controller is on ',MKS_port)
+PressureControlSer = serial.Serial(
+                port='COM9',
+                baudrate=9600,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=1
+            )
+
+PressureControlSer.write(b'R51 \r\n')
+time.sleep(0.1)  
+response = PressureControlSer.read_until(b'\r')
+print(['The response of the PC is',response])
+
+
+
+
+###### Initilize PA 
+[userfile, cycleTotalTime, cycleOnTime, cycleOffTime, pulse_ms, MAX_PULSE, chamber, process] = PA.InitilizePAs()
+
+###### Initiaize Spectrometer 
+Spec = ConF.ConnectOceanOptics()
+
+
+#%% CSV File and txt file creation 
+
+folder.mkdir(exist_ok=True)
+filepath = folder/'TXTtrial.txt'
+
+#
+# # Create txt file for experiment description 
+with open(filepath, "w") as f:
+    f.write("=== Experiment Description ===\n\n")
+    f.write(OutputInfo + '\n\n')
+    f.write("=== Experiment Header ===\n\n")
+    for key, value in HeaderData.items():
+        f.write(f"{key}\n    {value}\n\n")
+
+        
+#%% Preform Experiment
+# ===== Run metadata =====
+run_id = str(uuid.uuid4())[:8]   # short unique ID like 'a3f91c2d'
+start_time = datetime.now()
+# CSV file with Only Data
+rows = []
+
+integration_t = np.arange(30000,160000,2000) #placeholder integration times
+#Set Target Intensity 
+target_intensity = 120000
+
+base_spectra = []
+
+#Take base spectra at multiple integration times
+for int_t in integration_t:
+    base_wave, base_int, EC = ConF.TakeSpectra(Spec,int_t)
+    base_spectra.append((base_wave, base_int))
+
+df = pd.DataFrame({"Wavelength": base_spectra[0][0]})
+
+for int_time, (_, intensity) in zip(integration_t, base_spectra):
+    df[f"Int_{int_time}micro_secs"] = intensity
+
+base_file = os.path.join(folder, f"base_spectra_{timestamp}.csv")
+df.to_csv(base_file, index=False)
+
+# Need to Spark Plasma before the experiment starts 
+PA.SparkPlasmaOnlyPA()
+GammaOld = 0;
+SetPointNumber = 1 # 1 for pressure control 2 for Valve Position Control
+for n in Pressures:
+    #ConF.SetPressureStable(PressureControlSer,n,SetPointNumber )
+    for k in NitrogenPercent:
+        ConF.TwoGasMix(AlicatSer, N2, Ar, FlowRate, k)
+        time.sleep(0.1)
+        ArgonGasFlow = ConF.ReadGasFlow(AlicatSer, Ar)
+        NitrogenGasFlow = ConF.ReadGasFlow(AlicatSer, N2)
+        print(f'Argon Gas Flow: {ArgonGasFlow}')
+        print(f'Nitrogen Gas Flow: {NitrogenGasFlow}')
+        time.sleep(10)
+        
+        for j in Powers:
+            command = f'pow del {j}'
+            PA.sendCommand(command)
+            time.sleep(0.5)
+            i = 0
+            for l in Freqs:
+                #pa.write(command.encode('utf-8') + b'\r')
+                # Finds forward power and reverse power 
+                command = f'freq {l}'
+                PA.sendCommand(command)
+                time.sleep(0.05)
+                ForwardPowerTemp = []
+                ReversePowerTemp = []
+                DeliveredPowerTemp = []
+                GammaTemp = []
+                Wavelength = []
+                Intensity = []
+                Subtracted_Intensity = []
+                SpectraRows = []
+                for nn in range(3):
+                    SpectraFilename = f'Spectra_{j}W_{n}Torr_{k}NitrogenFlow'
+                    TxtData = PA.singlestat()
+                    DataRow = PA.ParseStat(TxtData)
+                
+                    fwd = float(DataRow['Forward W']['value'])
+                    rev = float(DataRow['Reverse W']['value'])
+                    Temp = float(DataRow['THERM3']['value'])
+                    
+                    ForwardPowerTemp.append(fwd)
+                    ReversePowerTemp.append(rev)
+                    DeliveredPowerTemp.append(fwd - rev)
+                
+                    GammaTemp.append(np.sqrt(rev / fwd) if fwd > 0 else np.nan)
+                    WL , Inten , EC = ConF.TakeSpectra(Spec,IntegrationTime)
+
+                    #find where max of intensity is and its value
+
+                    max_idx = np.argmax(Inten)
+
+                    max_intensity = Inten[max_idx]
+                    print(f'The Measured Maximum Intensity is {max_intensity} Counts')
+                    #ratio to match integration time array
+                    opt_int_time = IntegrationTime * target_intensity / max_intensity
+                
+                    #MaxInten = np.max(Inten)
+                    
+                    #print(f'The Maximum Intensity After Calibration {MaxInten} Counts')
+                    match_idx = np.argmin(np.abs(integration_t - opt_int_time))
+                    
+                    matched_base = base_spectra[match_idx]
+                    
+                    WL , Inten , EC = ConF.TakeSpectra(Spec,integration_t[match_idx])
+                    MaxInten = np.max(Inten)
+                    print(f'The Maximum Intensity After Calibration {MaxInten} Counts')
+                    
+                    matched_base_intensity = matched_base[1]
+
+                    subtracted_intensity = Inten - matched_base_intensity
+                    
+                    Wavelength.append(WL)
+                    Intensity.append(Inten)
+                    Subtracted_Intensity.append(subtracted_intensity)
+                # Save the Spectra 
+                # After the nn loop - build the spectra DataFrame
+                spectra_dfs = []
+                for nn, (WL, Inten, subtracted_intensity) in enumerate(zip(Wavelength, Intensity, Subtracted_Intensity)):
+                    temp_df = pd.DataFrame({
+                        'repeat': nn,
+                        'wavelength': WL,
+                        'intensity': Inten,
+                        'subtracted_intensity': subtracted_intensity
+                    })
+                    spectra_dfs.append(temp_df)
+
+                SpectraDataFrame = pd.concat(spectra_dfs, ignore_index=True)
+                SpectraFilename = f'Spectra_{j:.2f}W_{n:.2f}Torr_{k:.2f}NitrogenFlow_{l:.2f}MHz.csv'
+                SpectraSaveLocation = os.path.join(SpectraFolder, SpectraFilename)
+                SpectraDataFrame.to_csv(SpectraSaveLocation, index=False)
+                print(f'Data Saved to {SpectraSaveLocation}')
+                    
+                ForwardPower = np.mean(ForwardPowerTemp)
+                ReversePower = np.mean(ReversePowerTemp)
+                DeliveredPower = np.mean(DeliveredPowerTemp)
+                Gamma = np.mean(GammaTemp)
+                ForwardPowerError = np.std(ForwardPowerTemp)
+                ReversePowerError = np.std(ReversePowerTemp)
+                DeliveredPowerError = np.std(DeliveredPowerTemp)
+                GammaError = np.std(GammaTemp)
+                ArgonGasFlow = ConF.ReadGasFlow(AlicatSer, Ar)
+                NitrogenGasFlow = ConF.ReadGasFlow(AlicatSer, N2)
+                MeasuredPressure = ConF.ReadPressure(PressureControlSer)
+                # Saves each data point in a row
+                rows.append({
+                    "run_id": run_id,
+                    "timestamp": datetime.now(),
+                    "date": datetime.now().date(),
+                
+                    "pressure": n,
+                    'Measured Pressure':MeasuredPressure,
+                    'Argon_Gas_Flow':ArgonGasFlow,
+                    'Nitrogen_Gas_Flow':NitrogenGasFlow,
+                    'Nitrogen_Percent':k,
+                    "power": j,
+                    "frequency": l,
+                    "Temperaure3":Temp,
+                    "forward_power": ForwardPower,
+                    "forward_power_error":ForwardPowerError,
+                    "reverse_power": ReversePower,
+                    'reverse_power_error':ReversePowerError,
+                    "delivered_power": DeliveredPower,
+                    'delivered_power_error':DeliveredPowerError,
+                    "gamma": Gamma,
+                    'gamma_error':GammaError,
+                    'integration_time':IntegrationTime,
+                    'OES_File_Location_OceanOptis':SpectraSaveLocation
+                }) 
+                print(f'Forward Power: {ForwardPower}')
+                print(f'Reverse Power: {ReversePower}')
+                print(f'Temp3: {Temp}')
+                print(f'Argon Gas Flow {ArgonGasFlow}')
+                
+                if i > 1:
+                    # Check the descripencies between gammas
+                    PercentChange = (GammaOld - Gamma)/GammaOld
+                    if PercentChange > 0.2:
+                        PA.rfOff()
+                        print('Plasma Has probably de-ignigted')
+                        break
+                GammaOld = Gamma
+                i = i+1
+                if ReversePower > 70:
+                    print('Warning!! Too much reflected Power!')
+                    PA.rfOff()
+                    break
+        plt.figure(1)
+        plt.clf()
+        plt.plot(WL,Inten)
+        plt.show()
+        plt.xlabel('Wavelength / nm')
+        plt.ylabel('Intensity / a.u.')
+        plt.title('f{k}% Nitrogen {j}W Power ')
+# Save Data 
+df = pd.DataFrame(rows)
+filename = f"Reflection_sweep_{run_id}_{start_time.strftime('%Y%m%d_%H%M%S')}.csv"
+SaveLocation = os.path.join(folder,filename)
+df.to_csv(SaveLocation, index=False)
+# Save JSON file 
+meta_filename = folder / f"metadata_{run_id}.json"
+# with open(meta_filename, "w") as f:
+#     json.dump(HeaderData, f, indent=4)
+
+print(f"Saved: {filename}")
+
+# Turn RF Off
+PA.rfOff()
+# Clear Gas flow
+ConF.ClearGasFlow(AlicatSer, Ar)
+ConF.ClearGasFlow(AlicatSer, N2)
+time.sleep(2)
+# Disconnect from Com Ports
+AlicatSer.close()
+ConF.SetControlValvePosition(PressureControlSer,100,2 )
+PressureControlSer.close()
+PA.ClosePAs()
+
+print('Commands Finished and Serial Ports are closed!!!')       
