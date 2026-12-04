@@ -30,7 +30,7 @@ def ToNumber(Response):
 # Connect To MFCS
 found_devices, FoundPort = ConF.FindMFCs()
 AlicatSer = ConF.ConnectToMFCs(FoundPort)
-MFCAddress = found_devices[1]['address']   # change if you want a different MFC
+MFCAddress = found_devices[0]['address']   # change if you want a different MFC
 print(f'Alicat MFCs found on COM port {FoundPort}')
 print(f'Found Devices at {found_devices}')
 print(f'Using MFC at address {MFCAddress}')
