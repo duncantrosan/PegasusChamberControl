@@ -1,0 +1,13 @@
+# Experiment data: kept on disk, not tracked by git
+DataFrames/
+DataFiles/
+
+# Output CSVs the control scripts write into whatever folder they run from
+output_*.csv
+
+# Input files the code reads (calibration curves etc.) are always tracked
+!InputData/**
+
+# Python cache
+__pycache__/
+*.pyc

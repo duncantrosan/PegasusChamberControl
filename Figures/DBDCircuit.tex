@@ -1,0 +1,108 @@
+% DBD load circuit, drawn the way it is wired in the LTspice simulation.
+% Component names, values, switch models and every wire follow the LTspice
+% schematic. S1 (PlasmaNeg) and S2 (PlasmaPos) are LTspice voltage-controlled
+% switches (SW); their control pins sit across C_g with opposite polarity.
+\documentclass[landscape]{article}
+\usepackage[active,tightpage]{preview}
+\PreviewEnvironment{circuitikz}
+\setlength\PreviewBorder{5pt}
+\usepackage{siunitx}
+\usepackage[american,cuteinductors,smartlabels]
+{circuitikz}
+
+\usetikzlibrary{calc}
+\ctikzset{diode=full}
+\ctikzset{bipoles/thickness=1}
+\ctikzset{bipoles/length=0.8cm}
+\ctikzset{bipoles/diode/height=.375}
+\ctikzset{bipoles/diode/width=.3}
+\ctikzset{tripoles/thyristor/height=.8}
+\ctikzset{tripoles/thyristor/width=1}
+\ctikzset{bipoles/vsourceam/height/.initial=.7}
+\ctikzset{bipoles/vsourceam/width/.initial=.7}
+\tikzstyle{every node}=[font=\small]
+\tikzstyle{every path}=[line width=0.8pt,line cap=round,line join=round]
+
+% Name and value stacked, for labels beside vertical parts
+\newcommand{\nvl}[2]{\shortstack[r]{#1\\#2}} % label on the left
+\newcommand{\nvr}[2]{\shortstack[l]{#1\\#2}} % label on the right
+
+% LTspice-style voltage-controlled switch (SW symbol).
+% Default: control pins on the left, + on top; fixed contact at the top pin,
+% blade on the bottom pin. Mirror it like in LTspice with xscale=-1 / yscale=-1.
+% Pins (with \pic (S1) ...): S1-A fixed-contact pin, S1-B blade pin,
+%                             S1-P control +, S1-N control -
+\tikzset{
+  vcsw/.pic={
+    \draw[line width=0.6pt] (0,0) circle (0.45);
+    % switch: lead to the fixed contact, blade from the other lead
+    \draw (0,0.45) -- (0,0.245);
+    \draw[line width=0.6pt] (0,0.2) circle (0.045);
+    \draw[line width=0.6pt] (0,-0.45) -- (0,-0.4) -- (0.274,-0.002);
+    \draw[line width=0.6pt] (0.3,0.035) circle (0.045);
+    % control pins
+    \draw (-0.326,0.31) -- (-0.75,0.31);
+    \draw (-0.326,-0.31) -- (-0.75,-0.31);
+    \node[font=\scriptsize] at (-0.58,0.15) {$+$};
+    \node[font=\scriptsize] at (-0.58,-0.15) {$-$};
+    \coordinate (-A) at (0,0.45);
+    \coordinate (-B) at (0,-0.45);
+    \coordinate (-P) at (-0.75,0.31);
+    \coordinate (-N) at (-0.75,-0.31);
+  }
+}
+
+\begin{document}
+\begin{center}
+\begin{circuitikz}
+
+% ---------------- Input and parasitic capacitance ----------------
+\draw (0,10.6) node[above]{$V_\mathrm{in}$} to[short, o-] (0,10)
+  -- (5.7,10) -- (5.7,9.2);
+\draw (0,10) to[C, l^=\nvr{$C_\mathrm{par}$}{\SI{14}{pF}}] (0,0);
+\draw (0,0) -- (0,-0.3) node[ground,scale=2]{};
+\draw (0,0) -- (8.3,0);
+
+% ---------------- Top node: feeds C_g and both switches ----------------
+\draw (3.0,8.2) -- (3.0,9.2) -- (8.3,9.2) -- (8.3,8.2);
+
+% ---------------- Switches ----------------
+\pic[yscale=-1] (S1) at (6.75,6.9) {vcsw};   % PlasmaNeg: - on top, + below
+\pic[xscale=-1] (S2) at (9.85,6.9) {vcsw};   % PlasmaPos: pins on the right
+
+% Left loop: C_g, and S1's control pins across it (- to top, + to bottom)
+\draw (3.0,8.2) to[C, l_=\nvl{$C_g$}{\SI{2}{pF}}] (3.0,5.7);
+\draw (3.0,8.2) -- (6.0,8.2) -- (S1-N);
+\draw (3.0,5.7) -- (6.0,5.7) -- (S1-P);
+
+% Right loop: S1 and S2 in parallel, both into R_p
+\draw (S1-B) -- (6.75,8.2) -- (9.85,8.2) -- (S2-A);
+\draw (S1-A) -- (6.75,5.5) -- (9.85,5.5) -- (S2-B);
+
+% S2's control pins across C_g the other way round (+ to top, - to bottom)
+\draw (4.9,8.2) -- (4.9,8.7) -- (10.6,8.7) -- (S2-P);
+\draw (4.7,5.7) -- (4.7,5.0) -- (10.6,5.0) -- (S2-N);
+
+% ---------------- Plasma resistance and dielectric ----------------
+\draw (8.3,5.5) to[R, l^=\nvr{$R_p$}{\SI{10}{\kilo\ohm}}] (8.3,2.4);
+\draw (4.2,5.7) -- (4.2,2.4) -- (8.3,2.4);
+\draw (8.3,2.4) to[C, l^=\nvr{$C_{d1}$}{\SI{8}{pF}}] (8.3,0);
+
+% Junctions
+\draw (0,10) node[circ]{} (0,0) node[circ]{} (5.7,9.2) node[circ]{}
+      (3.0,8.2) node[circ]{} (4.9,8.2) node[circ]{} (8.3,8.2) node[circ]{}
+      (4.2,5.7) node[circ]{} (4.7,5.7) node[circ]{} (8.3,5.5) node[circ]{}
+      (8.3,2.4) node[circ]{};
+
+% ---------------- Switch labels and models ----------------
+\node[anchor=south west] at (7.05,7.2) {$S_1$};
+\node[anchor=north west] at (6.85,6.4) {\texttt{PlasmaNeg}};
+\node[anchor=north east] at (9.5,6.45) {$S_2$};
+\node[anchor=west] at (10.75,7.21) {\texttt{PlasmaPos}};
+\node[anchor=north west, align=left, font=\footnotesize\ttfamily] at (11.0,6.3)
+  {.model PlasmaNeg SW(Vt=7000, Vh=500)\\
+   .model PlasmaPos SW(Vt=7000, Vh=500)};
+
+\end{circuitikz}
+\end{center}
+\end{document}

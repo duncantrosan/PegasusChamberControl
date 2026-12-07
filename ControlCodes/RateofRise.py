@@ -17,6 +17,15 @@ by hand before starting.
 @author: lab-admin
 """
 
+import pathlib
+import sys
+
+# Main directory = the folder above ControlCodes. Putting it on the path lets this
+# script import ControlFunctions and InitializePa no matter where it is run from.
+MainFolder = pathlib.Path(__file__).resolve().parents[1]
+if str(MainFolder) not in sys.path:
+    sys.path.insert(0, str(MainFolder))
+
 import ControlFunctions as ConF
 import numpy as np
 import csv
@@ -25,8 +34,9 @@ import threading
 import time
 
 # Set Up experiment
-OutputFile = time.strftime('output_RateOfRise__%Y%m%d_%H%M%S.csv')  # timestamped so runs never overwrite
+OutputFile = ConF.DataFolder / time.strftime('output_RateOfRise__%Y%m%d_%H%M%S.csv')  # timestamped so runs never overwrite
 SampleTime = 1  # s between readings
+OutputFile.parent.mkdir(exist_ok=True)   # DataFrames isn't in git, so a fresh copy won't have it
 
 
 def ToNumber(Response):
