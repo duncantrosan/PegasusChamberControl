@@ -83,17 +83,17 @@ STATUS_PICTURES = {
 }
 PICTURE_SIZE = (330, 290)    # px shown in the top left corner
 
-POLL_PERIOD = 1.0            # s between readings
-PLOT_WINDOW = 600            # s of history in the plots
+POLL_PERIOD = 0.5            # s between readings
+PLOT_WINDOW = 300            # s of history in the plots
 TRIPLE_GAUGE_UNIT = 'Torr'   # whatever unit the VGC501 is set to
-MAX_FLOW = 100               # sccm, largest flow set point the GUI accepts
+MAX_FLOW = 40               # sccm, largest flow set point the GUI accepts
 MFC_ADDRESSES = 'ABCD'       # Gas 1-4: the Alicat addresses ConF.FindMFCs looks for
 
 # Pressure set point: starts with the curves in ConF.ARGON_CURVE_FILE, 'Load curves...' picks another CSV
 SETTLE_TIME = 10             # s after the final valve move before checking the pressure
 STEP_SETTLE_TIME = 5         # s after each turbo-protection step
-SETTLE_TIMEOUT = 90          # s at most to wait for the pressure to settle
-STABLE_READINGS = 5          # this many readings in a row must agree to count as settled
+SETTLE_TIMEOUT = 120          # s at most to wait for the pressure to settle
+STABLE_READINGS = 10          # this many readings in a row must agree to count as settled
 TOLERANCE = 0.05             # done when within max(5 %, ABS_TOLERANCE) of the target
 ABS_TOLERANCE = 1.0          # mTorr
 MAX_CORRECTIONS = 3
