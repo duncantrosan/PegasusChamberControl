@@ -17,6 +17,14 @@ What it does
       ('pow for', 'pow del', 'freq'), and RF on / off with PA.rfOn / PA.rfOff.
       Once a second it reads the PA's STAT (one command) for forward, reflected
       and delivered power and the PA temperature.
+    - Experimental diagnostics tab: 'RF frequency sweep...' opens a window with
+      the settings of RFFrequencySweep.py (the values at the top of that script
+      are the defaults) and runs the same sweep, saving forward and reflected
+      power, Gamma and THERM3 at every read. It uses the PA this window is
+      connected to and runs Initialize PA only if none is. 'None: I light the
+      plasma myself' skips lighting the plasma and sweeps straight away.
+      'Browse...' picks the file name and folder; by default it saves to
+      DataFrames/output_RFSweep_<date>_<time>.csv like the script.
 
 It only uses functions that are already in ControlFunctions.py and
 InitializePa.py. One background thread owns all the serial ports, so a reading
@@ -33,6 +41,8 @@ Safety (the same rules as ControlFunctions)
       the PA, and so does the hardware thread if it ever stops on an error.
     - RF trip: a STAT reading with reflected power above 100 W turns RF off at
       once (the same limit as MaxReflectedPower in RunExperiment.py).
+    - RF sweep: RF goes off at the end, on Stop sweep or RF off, on an error,
+      when the window closes, and above the sweep's reflected-power limit.
 
 Run with F5 in Spyder.
 """
@@ -45,6 +55,7 @@ MainFolder = pathlib.Path(__file__).resolve().parents[1]
 if str(MainFolder) not in sys.path:
     sys.path.insert(0, str(MainFolder))
 
+import ast
 import math
 import queue
 import re
@@ -53,6 +64,7 @@ import time
 from collections import deque
 
 import numpy as np
+import pandas as pd
 
 try:
     from qtpy import QtCore, QtGui, QtWidgets
@@ -113,6 +125,12 @@ PA_MISSES_SHOWN = 3          # STAT replies in a row that fail before the readin
                              # (one cut short now and then just keeps the last values)
 PA_REFLECTED_TRIP = 100      # W: a reading above this turns RF off at once (like MaxReflectedPower
                              # in RunExperiment.py); the reflected reading also shows red above it
+
+# RF frequency sweep (Experimental diagnostics tab): the same sweep as RFFrequencySweep.py
+SWEEP_SCRIPT = pathlib.Path(__file__).resolve().with_name('RFFrequencySweep.py')   # its settings are the defaults
+SWEEP_FALLBACK = {'StartFrequency': 2400, 'StopFrequency': 2440, 'StepFrequency': 2, 'Power': 50,
+                  'DwellTime': 0.2, 'ReadsPerStep': 3, 'MaxReflectedPower': 100,
+                  'SparkFrequency': 2286, 'SparkPower': 10}   # only for settings the script doesn't give
 
 FLOW_COLORS = ['#2f9e44', '#e8590c', '#7048e8', '#1098ad']
 GREEN, RED, GREY = '#2fb344', '#e03131', '#adb5bd'
@@ -294,6 +312,152 @@ class PressureJob:
 
 
 # ==========================================
+# RF frequency sweep: RFFrequencySweep.py run by the hardware thread
+# ==========================================
+class SweepStopped(Exception):
+    """Stop sweep (or RF off) was pressed."""
+
+
+class SweepTripped(Exception):
+    """A read showed more reflected power than MaxReflectedPower."""
+
+
+def SweepDefaults():
+    """The settings at the top of RFFrequencySweep.py (StartFrequency = 2400, ...), so the sweep window
+    starts with the same values as the script. Any it can't read come from SWEEP_FALLBACK."""
+    Defaults = dict(SWEEP_FALLBACK)
+    try:
+        Tree = ast.parse(SWEEP_SCRIPT.read_text(encoding='utf-8'))
+    except (OSError, SyntaxError, ValueError):
+        return Defaults
+    for Node in Tree.body:
+        if (isinstance(Node, ast.Assign) and len(Node.targets) == 1 and isinstance(Node.targets[0], ast.Name)
+                and Node.targets[0].id in Defaults):
+            try:
+                Value = ast.literal_eval(Node.value)
+            except ValueError:
+                continue
+            Name = Node.targets[0].id
+            if isinstance(Value, (int, float)) or (Value is None and Name in ('SparkFrequency', 'SparkPower')):
+                Defaults[Name] = Value   # None for the spark: you light the plasma yourself
+    return Defaults
+
+
+def SweepFrequencies(S):
+    """The frequencies the sweep steps through, as in RFFrequencySweep.py (StopFrequency included)."""
+    return range(S['StartFrequency'], S['StopFrequency'] + 1, S['StepFrequency'])
+
+
+def SweepEstimate(NumSteps, ReadsPerStep, DwellTime, SecondsPerRead=0.45, SecondsPerCommand=0.1):
+    """Rough sweep time in s, not counting lighting the plasma: EstimateRunTime in RFFrequencySweep.py."""
+    return 0.5 + NumSteps * (SecondsPerCommand + DwellTime + ReadsPerStep * SecondsPerRead)
+
+
+class SweepJob:
+    """
+    The sweep in RFFrequencySweep.py, on the PA this window is connected to (Start sweep runs
+    Initialize PA only if no PA is connected yet), and the PA stays connected at the end:
+    1. Light the plasma: pow for SparkPower, freq SparkFrequency, RF on. Then it waits for
+       'Plasma is on: start sweep' in the sweep window (Stop sweep turns RF off instead).
+       With SparkFrequency / SparkPower None ('None: I light the plasma myself') this is
+       skipped and the sweep starts straight away on the plasma that is on.
+    2. pow del Power, 0.5 s, then for each frequency: freq, wait DwellTime, ReadsPerStep STAT
+       reads. One row per read (forward and reverse power, Gamma = sqrt(P_rev / P_fwd), THERM3,
+       then everything else STAT reports), and the CSV is saved after every read.
+    3. RF off at the end, on Stop sweep or RF off, on an error, or when a read shows more
+       reflected power than MaxReflectedPower (Hardware.EndSweep).
+    Each Tick does one whole frequency step, so the gauges are read and queued commands run
+    between steps; Stop sweep also stops a step between two reads (Hardware.SweepStop).
+    """
+
+    def __init__(self, Settings, OutputFile=None):
+        """OutputFile: the CSV picked with Browse..., or None for the timestamped name in DataFrames."""
+        self.S = dict(Settings)
+        self.Frequencies = list(SweepFrequencies(self.S))
+        self.Total = len(self.Frequencies) * self.S['ReadsPerStep']
+        self.Estimate = SweepEstimate(len(self.Frequencies), self.S['ReadsPerStep'], self.S['DwellTime'])
+        Folder = pathlib.Path(getattr(ConF, 'DataFolder', MainFolder / 'DataFrames'))
+        self.OutputFile = (pathlib.Path(OutputFile) if OutputFile is not None else
+                           Folder / time.strftime('output_RFSweep_%Y%m%d_%H%M%S.csv'))   # timestamped so runs never overwrite
+        self.Data = []
+        self.LightPlasma = self.S['SparkFrequency'] is not None and self.S['SparkPower'] is not None
+        self.State = 'spark' if self.LightPlasma else 'power'   # spark -> waiting -> power -> step
+        self.Step = 0            # index of the next frequency
+        self.SweepStart = None   # perf_counter when the sweep power was set
+
+    def ReadStat(self, Hw):
+        """One STAT read as {name: number}: ReadStat in RFFrequencySweep.py."""
+        def Stat():
+            Hw.PA.clear_read_buffer()   # throw away leftover replies so this is a fresh STAT
+            return Hw.PA.singlestat()
+        Text, _ = Hw.Captured(Stat)
+        if not Text:
+            return {}
+        return {Name: Item['value'] for Name, Item in Hw.PA.ParseStat(Text).items()
+                if isinstance(Item, dict) and 'value' in Item}
+
+    def Tick(self, Hw):
+        """Move the sweep along. True when every frequency is done."""
+        S = self.S
+        if self.State == 'spark':   # same steps as PA.SparkPlasmaOnlyPA
+            Hw.PACommand(f"pow for {S['SparkPower']}")
+            Hw.Post('pa_sent', 'Forward', S['SparkPower'])
+            Hw.PACommand(f"freq {S['SparkFrequency']}")
+            Hw.Post('pa_sent', 'Frequency', S['SparkFrequency'])
+            Hw.Captured(Hw.PA.rfOn)
+            Hw.Tripped = False
+            Hw.Post('rf', True)
+            Hw.Log(f"Sweep: RF on at {S['SparkFrequency']} MHz, {S['SparkPower']} W forward")
+            self.State = 'waiting'
+            Hw.Post('sweep', 'waiting', f"RF is on at {S['SparkFrequency']} MHz. Is the plasma on?")
+            return False
+
+        if self.State == 'waiting':   # until Hardware.DoSweepPlasmaOn
+            return False
+
+        if self.State == 'power':
+            self.SweepStart = time.perf_counter()
+            Hw.PACommand(f"pow del {S['Power']}")
+            Hw.Post('pa_sent', 'Delivered', S['Power'])
+            time.sleep(0.5)
+            self.OutputFile.parent.mkdir(parents=True, exist_ok=True)   # DataFrames isn't in git, so a fresh copy won't have it
+            self.State = 'step'   # and straight on to the first frequency
+
+        # One frequency
+        Freq = self.Frequencies[self.Step]
+        Hw.Captured(Hw.PA.sendCommand, f'freq {Freq}')
+        Hw.Post('pa_sent', 'Frequency', Freq)
+        time.sleep(S['DwellTime'])
+        for Read in range(1, S['ReadsPerStep'] + 1):
+            if Hw.SweepStop.is_set():
+                raise SweepStopped()
+            Stat = self.ReadStat(Hw)
+            Forward = Stat.get('Forward W', np.nan)
+            Reverse = Stat.get('Reverse W', np.nan)
+            Gamma = np.sqrt(Reverse / Forward) if Forward > 0 else np.nan   # |Gamma| = sqrt(P_rev / P_fwd)
+            Row = {
+                'Time': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'Frequency_MHz': Freq,
+                'DeliveredPowerSetpoint_W': S['Power'],
+                'Read': Read,
+                'ForwardPower_W': Forward,
+                'ReversePower_W': Reverse,
+                'Gamma': Gamma,
+                'THERM3_C': Stat.get('THERM3', np.nan),
+                **Stat,   # everything else STAT reports, for reference
+            }
+            self.Data.append(Row)
+            # SaveData (after every read so nothing is lost if the run stops early)
+            pd.DataFrame(self.Data).to_csv(self.OutputFile, index=False)
+            Hw.Post('sweep_read', Row, Stat, len(self.Data), self.Total)
+            if Stat.get('Reverse W', 0) > S['MaxReflectedPower']:
+                raise SweepTripped(f"Reflected power {Stat['Reverse W']} W is above "
+                                   f"{S['MaxReflectedPower']} W: sweep stopped")
+        self.Step += 1
+        return self.Step >= len(self.Frequencies)
+
+
+# ==========================================
 # Hardware thread: owns every serial port
 # ==========================================
 class Hardware(threading.Thread):
@@ -328,6 +492,10 @@ class Hardware(threading.Thread):
         self.PAMisses = 0           # STAT reads in a row that failed
         self.Tripped = False        # RF was turned off by the reflected-power trip (logged once per trip)
         self.Capturing = None       # list while prints are being collected instead of logged
+        # RF frequency sweep: the SweepJob while one runs, and the flag the window sets for Stop sweep
+        # (read between STAT reads, so a step stops without waiting for its turn in the command queue)
+        self.Sweep = None
+        self.SweepStop = threading.Event()
 
     # ---------- messages to the window ----------
     def Post(self, Kind, *Data):
@@ -373,6 +541,7 @@ class Hardware(threading.Thread):
                 if any(D is not None for D in (self.Butterfly, self.AlicatSer, self.VGC, self.PAText)):
                     self.Poll()
                     self.TickJob()
+                    self.TickSweep()
         except Exception as e:
             self.Log(f'Hardware thread stopped: {e}')
             self.ClosePA(RFOff=True)   # nothing would be watching the plasma any more
@@ -419,7 +588,8 @@ class Hardware(threading.Thread):
         if self.AlicatSer is not None:
             R['Flows'] = {M['address']: self.TryRead(f'MFC {M["address"]}', lambda A=M['address']: self.ReadFlow(A))
                           for M in self.MFCs}
-        if self.PAText is not None and Start >= self.NextPARead:
+        # While the sweep steps it reads STAT itself (and posts those readings), so no STAT read here then
+        if self.PAText is not None and Start >= self.NextPARead and (self.Sweep is None or self.Sweep.State == 'waiting'):
             self.NextPARead = Start + PA_POLL_PERIOD - 0.1   # 0.1 s slack so it keeps step with the poll
             R['PA'] = self.ReadPA()
         self.Latest = R
@@ -600,6 +770,8 @@ class Hardware(threading.Thread):
             self.Log(f'TRIP: reflected power {Reflected:.1f} W is above {PA_REFLECTED_TRIP} W: RF turned off')
         self.Tripped = True
         self.Post('rf', 'tripped')
+        if self.Sweep is not None:   # waiting for the plasma: don't start sweeping with RF off
+            self.EndSweep('Sweep stopped: RF tripped', Tripped=True)
 
     def PACommand(self, Command):
         """PA.sendCommand(Command), with the PA's reply in one line of the log."""
@@ -621,21 +793,33 @@ class Hardware(threading.Thread):
             Who = f'PA res {Res}' if len(Headers) > 1 and Res is not None else 'PA'
             self.Log(f'{Who}: {Command}   (reply: {" | ".join(Reply) or "none"})')
 
+    def NoSweep(self):
+        if self.Sweep is not None:
+            raise RuntimeError('the RF sweep is using the PA: stop the sweep first')
+
     def DoPAForward(self, Watts):
+        self.NoSweep()
         self.PACommand(f'pow for {Watts}')
         self.Post('pa_sent', 'Forward', Watts)
 
     def DoPADelivered(self, Watts):
+        self.NoSweep()
         self.PACommand(f'pow del {Watts}')
         self.Post('pa_sent', 'Delivered', Watts)
 
     def DoPAFrequency(self, MHz):
+        self.NoSweep()
         self.PACommand(f'freq {MHz}')
         self.Post('pa_sent', 'Frequency', MHz)
 
     def DoRF(self, On):
         if self.PAText is None:
             raise RuntimeError('no PA: press Initialize PA first')
+        if self.Sweep is not None:
+            if On:
+                self.NoSweep()
+            self.EndSweep('Sweep stopped: RF off pressed')   # turns RF off
+            return
         self.Captured(self.PA.rfOn if On else self.PA.rfOff)
         self.Tripped = False
         self.Post('rf', On)
@@ -645,6 +829,8 @@ class Hardware(threading.Thread):
         """Let go of the PA ports (PA.ClosePAs), turning RF off first if asked."""
         if self.PAText is None:
             return
+        if self.Sweep is not None:
+            self.EndSweep('Sweep stopped: PA let go')   # turns RF off
         try:
             if RFOff:
                 self.Captured(self.PA.rfOff)
@@ -659,6 +845,80 @@ class Hardware(threading.Thread):
             self.PAText = self.PALast = None
             self.PAMisses = 0
             self.Failing.discard('PA')
+
+    # ---------- RF frequency sweep (SweepJob) ----------
+    def DoStartSweep(self, Settings, OutputFile=None):
+        try:
+            if self.Sweep is not None:
+                raise RuntimeError('a sweep is already running')
+            if self.PAText is None:   # connects only when no PA is connected yet, never again if one is
+                self.Log('Sweep: no PA connected yet, running Initialize PA first')
+                self.DoInitPA()
+                if self.PAText is None:
+                    raise RuntimeError('no PA found: check the USB cable and 24 V supply')
+            self.SweepStop.clear()
+            Sweep = SweepJob(Settings, OutputFile)
+        except Exception as e:
+            self.Post('sweep', 'done', f'Sweep not started: {e}')
+            raise
+        self.Sweep = Sweep
+        S = Sweep.S
+        self.Log(f"Sweep: {S['StartFrequency']}-{S['StopFrequency']} MHz in {S['StepFrequency']} MHz steps at "
+                 f"{S['Power']} W delivered, {Sweep.Total} reads, saving to {Sweep.OutputFile}")
+        if Sweep.LightPlasma:
+            self.Post('sweep', 'starting', f"Lighting the plasma: {S['SparkPower']} W forward at {S['SparkFrequency']} MHz...")
+        else:
+            self.Log('Sweep: lighting the plasma: None (you lit it), sweeping straight away')
+            self.Post('sweep', 'running', 'Sweeping the plasma you lit...')
+        self.TickSweep()   # lights the plasma (or sweeps) now, not at the next reading
+
+    def DoSweepPlasmaOn(self):
+        if self.Sweep is None or self.Sweep.State != 'waiting':
+            return
+        self.Sweep.State = 'power'
+        self.Post('sweep', 'running', 'Sweeping...')
+        self.TickSweep()
+
+    def DoSweepStop(self):
+        if self.Sweep is not None:
+            self.EndSweep('Sweep stopped')
+
+    def TickSweep(self):
+        if self.Sweep is None:
+            return
+        try:
+            if self.SweepStop.is_set():
+                raise SweepStopped()
+            if self.Sweep.Tick(self):
+                self.EndSweep(None)
+        except SweepStopped:
+            self.EndSweep('Sweep stopped')
+        except SweepTripped as e:
+            self.EndSweep(str(e), Tripped=True)
+        except Exception as e:
+            self.EndSweep(f'Sweep stopped: {e}')
+
+    def EndSweep(self, Why, Tripped=False):
+        """RF off, as at the end of RFFrequencySweep.py, and say how it went. Why: None when every
+        frequency was done, else why it stopped early."""
+        Sweep, self.Sweep = self.Sweep, None
+        if Sweep is None:
+            return
+        if self.PAText is not None:
+            try:
+                self.Captured(self.PA.rfOff)
+                self.Tripped = Tripped
+                self.Post('rf', 'tripped' if Tripped else False)
+            except Exception as e:
+                self.Log(f'Sweep: RF off failed: {e}')
+        Parts = [Why or 'Sweep finished, RF off',
+                 f'{len(Sweep.Data)} reads saved to {Sweep.OutputFile}' if Sweep.Data else 'No data saved']
+        if Sweep.SweepStart is not None:   # compare with the estimate to tune SecondsPerRead
+            Parts.append(f'Sweep took {time.perf_counter() - Sweep.SweepStart:.0f} s '
+                         f'(estimate was {Sweep.Estimate:.0f} s)')
+        Text = '. '.join(Parts)
+        self.Log(Text)
+        self.Post('sweep', 'done', Text)
 
     # ---------- pressure-flow curves ----------
     def LoadCurves(self, File):
@@ -714,6 +974,8 @@ class Hardware(threading.Thread):
 
     def DoShutdown(self, Safe):
         """Close the GUI. Safe: RF off, gas off, then open the valve (in steps above 200 mTorr) first."""
+        if self.Sweep is not None:   # a sweep always ends with RF off, even with 'Leave as is'
+            self.EndSweep('Sweep stopped: window closed')
         self.Job = None
         if Safe and self.PAText is not None:
             self.ClosePA(RFOff=True)
@@ -795,6 +1057,8 @@ class ChamberWindow(QtWidgets.QMainWindow):
                         'PA': None, 'PATried': False, 'PAMaxPower': PA_MAX_POWER}
         self.CurvesLoaded = self.JobRunning = self.Scanning = self.Closing = self.HardwareDone = False
         self.PAScanning = False
+        self.SweepState = None     # None, or 'starting' / 'waiting' / 'running' while an RF sweep runs
+        self.SweepWindow = None    # made the first time 'RF frequency sweep...' is pressed
         self.Target = None
         self.MFCRows, self.FlowLines, self.FlowFound = {}, {}, None
         self.Pictures = LoadStatusPictures()
@@ -852,9 +1116,11 @@ class ChamberWindow(QtWidgets.QMainWindow):
         Page.addLayout(Middle, 1)
         self.Tabs.addTab(ControlTab, 'Chamber control')
 
-        # ---- Tab 2: experimental diagnostics (empty for now: add widgets to self.DiagnosticsLayout) ----
+        # ---- Tab 2: experimental diagnostics (add more widgets to self.DiagnosticsLayout) ----
         self.DiagnosticsTab = QtWidgets.QWidget(objectName='Central')
         self.DiagnosticsLayout = QtWidgets.QVBoxLayout(self.DiagnosticsTab)
+        self.DiagnosticsLayout.addWidget(self.BuildExperiments())
+        self.DiagnosticsLayout.addStretch()
         self.Tabs.addTab(self.DiagnosticsTab, 'Experimental diagnostics')
 
         # Bottom: log, seen from every tab
@@ -1014,7 +1280,7 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.InitPAButton = QtWidgets.QPushButton('Initialize PA', objectName='Primary', clicked=lambda: self.Send('InitPA'))
         self.InitPAButton.setToolTip('import InitializePa, then things = InitializePa.InitilizePAs()')
         self.RFOnButton = QtWidgets.QPushButton('RF on', clicked=lambda: self.Send('RF', True))
-        self.RFOffButton = QtWidgets.QPushButton('RF off', clicked=lambda: self.Send('RF', False))
+        self.RFOffButton = QtWidgets.QPushButton('RF off', clicked=self.RFOff)
         self.RFOnButton.setToolTip('PA.rfOn()')
         self.RFOffButton.setToolTip('PA.rfOff()')
         self.RFState = QtWidgets.QLabel(objectName='RF', alignment=QtCore.Qt.AlignCenter)
@@ -1051,6 +1317,24 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.ShowRF(None)
         return Group
 
+    def BuildExperiments(self):
+        Group = QtWidgets.QGroupBox('Experiments')
+        Row = QtWidgets.QHBoxLayout(Group)
+        self.SweepButton = QtWidgets.QPushButton('RF frequency sweep...', objectName='Primary', clicked=self.OpenSweep)
+        self.SweepButton.setToolTip('Opens the RF frequency sweep window (RFFrequencySweep.py)')
+        Row.addWidget(self.SweepButton)
+        Row.addSpacing(10)
+        Row.addWidget(QtWidgets.QLabel('Steps the PA frequency and saves forward and reflected power, Gamma and THERM3 '
+                                       'at every step (the same sweep as RFFrequencySweep.py).', objectName='Caption'), 1)
+        return Group
+
+    def OpenSweep(self):
+        if self.SweepWindow is None:
+            self.SweepWindow = SweepWindow(self)
+        self.SweepWindow.show()
+        self.SweepWindow.raise_()
+        self.SweepWindow.activateWindow()
+
     def BuildPlots(self):
         Group = QtWidgets.QGroupBox(f'Last {PLOT_WINDOW // 60} minutes')
         Box = QtWidgets.QVBoxLayout(Group)
@@ -1083,6 +1367,11 @@ class ChamberWindow(QtWidgets.QMainWindow):
     # ---------- talking to the hardware thread ----------
     def Send(self, Name, *Args):
         self.Hw.Commands.put((Name, *Args))
+
+    def RFOff(self):
+        if self.SweepState is not None:
+            self.Hw.SweepStop.set()   # stops a sweep step between two reads, without waiting for the queue
+        self.Send('RF', False)
 
     def LoadCurves(self):
         Folder = getattr(ConF, 'DataFolder', MainFolder)   # where UpdatedPressureFlowCurves.py saves new curves
@@ -1142,6 +1431,19 @@ class ChamberWindow(QtWidgets.QMainWindow):
                 Sent.setText(f'Sent: {Value}{Suffix}   at {time.strftime("%H:%M:%S")}')
             elif Kind == 'rf':
                 self.ShowRF(Data[0])
+            elif Kind == 'sweep':   # (state, text): 'starting', 'waiting', 'running' or 'done'
+                State, Text = Data
+                self.SweepState = None if State == 'done' else State
+                if self.SweepWindow is not None:
+                    self.SweepWindow.ShowState(State, Text)
+                    if State == 'waiting':   # it needs an answer: bring the window back if it was closed
+                        self.OpenSweep()
+            elif Kind == 'sweep_read':   # (row saved, STAT values, reads done, reads in all)
+                Row, Stat, Done, Total = Data
+                if self.Devices['PA'] is not None:
+                    self.ShowPAReading(Stat)   # the poll doesn't read STAT while the sweep does
+                if self.SweepWindow is not None:
+                    self.SweepWindow.ShowRead(Row, Done, Total)
             elif Kind == 'closed':
                 self.HardwareDone = True
                 if self.Closing:
@@ -1253,6 +1555,7 @@ class ChamberWindow(QtWidgets.QMainWindow):
 
     def ShowPAReading(self, Stat):
         """Stat: the STAT values ({'Forward W': .., 'Reverse W': .., 'THERM3': ..}), or None for no reading."""
+        self.LastPAStat = Stat   # the sweep window shows it before a sweep on a plasma you lit
         Stat = Stat or {}
         Forward, Reflected, Temp = (Stat.get(K, math.nan) for K in ('Forward W', 'Reverse W', 'THERM3'))
         def Text(Value, Format):
@@ -1282,11 +1585,11 @@ class ChamberWindow(QtWidgets.QMainWindow):
         Idle = not self.Scanning and not self.Closing
         Butterfly = Idle and D['Butterfly'] is not None
         Alicat = Idle and D['Alicat'] is not None
-        PA = Idle and not self.PAScanning and D['PA'] is not None
+        PA = Idle and not self.PAScanning and D['PA'] is not None and self.SweepState is None   # the sweep has the PA
         self.RescanButton.setEnabled(Idle and not self.PAScanning)
         self.DisconnectButton.setEnabled(Idle and not self.PAScanning and
-                                         (Butterfly or Alicat or D['VGC'] is not None or PA))
-        self.InitPAButton.setEnabled(Idle and not self.PAScanning)
+                                         (Butterfly or Alicat or D['VGC'] is not None or D['PA'] is not None))
+        self.InitPAButton.setEnabled(Idle and not self.PAScanning and self.SweepState is None)
         InitText = 'Initialize PA again' if D['PA'] is not None else 'Initialize PA'
         if self.InitPAButton.text() != InitText:
             self.InitPAButton.setText(InitText)
@@ -1306,6 +1609,8 @@ class ChamberWindow(QtWidgets.QMainWindow):
             for Widget in Row['Widgets']:
                 Widget.setEnabled(Alicat and Address in Found)
         self.CurveButton.setEnabled(Idle and not self.JobRunning)
+        if self.SweepWindow is not None:
+            self.SweepWindow.UpdateButtons()
 
     # ---------- closing ----------
     def AskHowToClose(self):
@@ -1341,6 +1646,222 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.Closing = True
         self.PressureStatus.setText('Shutting down...')
         self.Send('Shutdown', Choice == 'safe')
+
+
+class SweepWindow(QtWidgets.QDialog):
+    """
+    RF frequency sweep: the settings of RFFrequencySweep.py (the values at the top of the script
+    are the defaults), the estimated time, and the progress. The sweep itself runs in the hardware
+    thread (SweepJob) on the PA this window is connected to (Initialize PA first only if none is).
+    Closing this window doesn't stop a sweep.
+    """
+    # (setting in RFFrequencySweep.py, caption, low, high, decimals, suffix)
+    SWEEP_FIELDS = [
+        ('StartFrequency', 'Start frequency', *PA_FREQUENCY_RANGE, 0, ' MHz'),
+        ('StopFrequency', 'Stop frequency (included)', *PA_FREQUENCY_RANGE, 0, ' MHz'),
+        ('StepFrequency', 'Step', 1, 100, 0, ' MHz'),
+        ('Power', 'Delivered power   (pow del)', 0, PA_MAX_POWER, 0, ' W'),
+        ('DwellTime', 'Wait after each frequency change', 0, 10, 2, ' s'),
+        ('ReadsPerStep', 'STAT reads saved per frequency', 1, 50, 0, ''),
+        ('MaxReflectedPower', 'Stop above reflected power', 1, PA_REFLECTED_TRIP, 0, ' W'),
+    ]
+    SPARK_FIELDS = [
+        ('SparkFrequency', 'Frequency', *PA_FREQUENCY_RANGE, 0, ' MHz'),
+        ('SparkPower', 'Forward power   (pow for)', 0, PA_MAX_POWER, 0, ' W'),
+    ]
+
+    def __init__(self, Main):
+        super().__init__(Main, objectName='Central')
+        self.Main = Main
+        self.Valid = True
+        self.EstimateText = ''
+        self.setWindowTitle('RF frequency sweep')
+        Defaults = SweepDefaults()
+        Layout = QtWidgets.QVBoxLayout(self)
+
+        self.Spins = {}
+        for Title, Fields in [('Sweep', self.SWEEP_FIELDS), ('Lighting the plasma first', self.SPARK_FIELDS)]:
+            Group = QtWidgets.QGroupBox(Title)
+            Grid = QtWidgets.QGridLayout(Group)
+            for i, (Key, Caption, Low, High, Decimals, Suffix) in enumerate(Fields):
+                Row, Column = divmod(i, 3)
+                Value = SWEEP_FALLBACK[Key] if Defaults[Key] is None else Defaults[Key]   # None: see NoSpark
+                Spin = Main.Spin(Low, High, Decimals, Value, Suffix)
+                Spin.setToolTip(f'{Key} in RFFrequencySweep.py')
+                Spin.valueChanged.connect(self.UpdateEstimate)
+                Grid.addWidget(QtWidgets.QLabel(Caption, objectName='Caption'), 2 * Row, Column)
+                Grid.addWidget(Spin, 2 * Row + 1, Column)
+                self.Spins[Key] = Spin
+            Layout.addWidget(Group)
+        # None option for lighting the plasma (SparkFrequency = None in the script)
+        self.NoSpark = QtWidgets.QCheckBox('None: I light the plasma myself, the sweep starts straight away')
+        self.NoSpark.setToolTip('SparkFrequency = None in RFFrequencySweep.py: no pow for / freq / RF on and no '
+                                '"Is the plasma on?" before the sweep. RF still goes off at the end.')
+        self.NoSpark.setChecked(Defaults['SparkFrequency'] is None or Defaults['SparkPower'] is None)
+        self.NoSpark.toggled.connect(self.UpdateEstimate)
+        Grid.addWidget(self.NoSpark, 2, 0, 1, 3)   # under the spark settings
+        self.Spins['MaxReflectedPower'].setToolTip(
+            f'MaxReflectedPower in RFFrequencySweep.py: a read above this turns RF off and stops the sweep. '
+            f'At most {PA_REFLECTED_TRIP} W, the trip limit of this window.')
+
+        self.Estimate = QtWidgets.QLabel(objectName='Status', wordWrap=True)
+        Layout.addWidget(self.Estimate)
+        # Where the data goes: the timestamped name in DataFrames unless Browse... picks a name and folder
+        self.OutputFile = None   # None: DataFrames/output_RFSweep_<date>_<time>.csv, named when the sweep starts
+        FileRow = QtWidgets.QHBoxLayout()
+        self.SavesTo = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
+        self.BrowseButton = QtWidgets.QPushButton('Browse...', clicked=self.BrowseOutput)
+        self.BrowseButton.setToolTip('Pick the name and folder of the CSV this sweep saves')
+        self.DefaultFileButton = QtWidgets.QPushButton('Default name', clicked=lambda: self.SetOutput(None))
+        self.DefaultFileButton.setToolTip('Back to DataFrames/output_RFSweep_<date>_<time>.csv')
+        FileRow.addWidget(self.SavesTo, 1)
+        for Button in (self.BrowseButton, self.DefaultFileButton):
+            Button.setAutoDefault(False)
+            FileRow.addWidget(Button, 0, QtCore.Qt.AlignTop)
+        Layout.addLayout(FileRow)
+
+        Buttons = QtWidgets.QHBoxLayout()
+        self.StartButton = QtWidgets.QPushButton('Start sweep', objectName='Primary', clicked=self.Start)
+        self.PlasmaButton = QtWidgets.QPushButton('Plasma is on: start sweep', objectName='Primary',
+                                                  clicked=lambda: self.Main.Send('SweepPlasmaOn'))
+        self.StopButton = QtWidgets.QPushButton('Stop sweep (RF off)', clicked=self.Stop)
+        for Button in (self.StartButton, self.PlasmaButton, self.StopButton):
+            Button.setAutoDefault(False)   # Enter in a box doesn't press a button
+            Buttons.addWidget(Button)
+        Buttons.addStretch()
+        Layout.addLayout(Buttons)
+
+        self.Progress = QtWidgets.QProgressBar(format='%v / %m reads')
+        self.Progress.setValue(0)
+        self.Status = QtWidgets.QLabel('Not started', objectName='Status', wordWrap=True)
+        self.Status.setMinimumHeight(2 * self.Status.fontMetrics().lineSpacing() + 8)
+        self.LastRead = QtWidgets.QLabel('', objectName='Caption', wordWrap=True)
+        self.NoPA = QtWidgets.QLabel('No PA connected yet: Start sweep runs Initialize PA first.', wordWrap=True)
+        Note = QtWidgets.QLabel('Uses the PA the main window is connected to (it only connects if none is) and leaves '
+                                'it connected at the end. Set the gas and pressure in the main window first. RF off in '
+                                'the main window also stops the sweep.', objectName='Caption', wordWrap=True)
+        for Widget in (self.Progress, self.Status, self.LastRead, self.NoPA, Note):
+            Layout.addWidget(Widget)
+        self.resize(640, self.sizeHint().height())
+
+        self.SetOutput(None)
+        self.UpdateEstimate()
+
+    def Settings(self):
+        """{setting: value} with the names in RFFrequencySweep.py; whole numbers except DwellTime, and
+        SparkFrequency / SparkPower None when you light the plasma yourself."""
+        S = {Key: Spin.value() for Key, Spin in self.Spins.items()}
+        S = {Key: Value if Key == 'DwellTime' else int(round(Value)) for Key, Value in S.items()}
+        if self.NoSpark.isChecked():
+            S['SparkFrequency'] = S['SparkPower'] = None
+        return S
+
+    def DefaultFolder(self):
+        return pathlib.Path(getattr(ConF, 'DataFolder', MainFolder / 'DataFrames'))
+
+    def SetOutput(self, File):
+        """File: the CSV to save to, or None for the default timestamped name in DataFrames."""
+        self.OutputFile = None if File is None else pathlib.Path(File)
+        self.SavesTo.setText(f'Saves to {self.DefaultFolder() / "output_RFSweep_<date>_<time>.csv"}'
+                             if self.OutputFile is None else f'Saves to {self.OutputFile}')
+        self.UpdateButtons()
+
+    def BrowseOutput(self):
+        # Starts at the current choice, or at the default folder with the default name for now
+        Suggested = self.OutputFile or self.DefaultFolder() / time.strftime('output_RFSweep_%Y%m%d_%H%M%S.csv')
+        if not Suggested.parent.exists():   # DataFrames isn't in git, so a fresh copy won't have it
+            Suggested = MainFolder / Suggested.name
+        File, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Save the sweep data as', str(Suggested),
+                                                        'CSV files (*.csv);;All files (*)')
+        if File:
+            File = pathlib.Path(File)
+            self.SetOutput(File if File.suffix else File.with_suffix('.csv'))
+
+    def UpdateEstimate(self):
+        S = self.Settings()
+        self.Valid = S['StopFrequency'] >= S['StartFrequency']
+        if self.Valid:
+            N = len(SweepFrequencies(S))
+            Minutes, Seconds = divmod(round(SweepEstimate(N, S['ReadsPerStep'], S['DwellTime'])), 60)
+            self.EstimateText = (f"{N} frequencies x {S['ReadsPerStep']} reads = {N * S['ReadsPerStep']} measurements, "
+                                 f'estimated sweep time {Minutes} min {Seconds} s')
+        else:
+            self.EstimateText = 'The stop frequency is below the start frequency'
+        self.Estimate.setText(self.EstimateText)
+        self.UpdateButtons()
+
+    def Start(self):
+        S = self.Settings()
+        Box = QtWidgets.QMessageBox(self)
+        Box.setWindowTitle('RF frequency sweep')
+        Box.setText(f'{self.EstimateText}\n\nContinue?')
+        if S['SparkFrequency'] is not None:
+            Info = (f"RF goes on at {S['SparkFrequency']} MHz with {S['SparkPower']} W forward to light the plasma, "
+                    'then it asks whether the plasma is on.')
+        else:
+            Info = 'Lighting the plasma: None. The sweep starts straight away, so the plasma should be on already.'
+            Stat = (self.Main.LastPAStat or {}) if self.Main.Devices['PA'] is not None else {}
+            if np.isfinite(Stat.get('Forward W', math.nan)):
+                Info += f"\nThe PA reads {Stat['Forward W']:.1f} W forward, {Stat.get('Reverse W', math.nan):.1f} W reflected now."
+                if Stat['Forward W'] < 1:
+                    Info += ' Is RF on?'
+        if self.Main.Devices['PA'] is None:
+            Info += '\nNo PA is connected yet: it runs Initialize PA first.'
+        if self.OutputFile is None:
+            Info += f'\n\nSaves to {self.DefaultFolder() / "output_RFSweep_<date>_<time>.csv"}'
+        else:
+            Info += f'\n\nSaves to {self.OutputFile}'
+            if self.OutputFile.exists():
+                Info += f'\n{self.OutputFile.name} already exists: it will be replaced.'
+        Box.setInformativeText(Info)
+        Yes = Box.addButton('Yes', QtWidgets.QMessageBox.YesRole)
+        Box.addButton('No', QtWidgets.QMessageBox.NoRole)
+        Box.setDefaultButton(Yes)
+        RunDialog(Box)
+        if Box.clickedButton() != Yes:
+            return
+        self.Main.SweepState = 'starting'   # until the hardware thread says how it went
+        self.Progress.setRange(0, len(SweepFrequencies(S)) * S['ReadsPerStep'])
+        self.Progress.setValue(0)
+        self.LastRead.setText('')
+        self.Status.setText('Starting...')
+        self.Main.Send('StartSweep', S, self.OutputFile)
+        self.UpdateButtons()
+
+    def Stop(self):
+        self.Main.Hw.SweepStop.set()   # stops a step between two reads, without waiting for the queue
+        self.Main.Send('SweepStop')
+
+    def ShowState(self, State, Text):
+        self.Status.setText(Text)
+        self.UpdateButtons()
+
+    def ShowRead(self, Row, Done, Total):
+        def Text(Value, Format):
+            return '--' if not np.isfinite(Value) else format(Value, Format)
+        self.Progress.setRange(0, Total)
+        self.Progress.setValue(Done)
+        self.Status.setText(f"Sweeping: {Row['Frequency_MHz']} MHz")
+        self.LastRead.setText(f"Last read: {Row['Frequency_MHz']} MHz, read {Row['Read']}: "
+                              f"forward {Text(Row['ForwardPower_W'], '.1f')} W, "
+                              f"reflected {Text(Row['ReversePower_W'], '.1f')} W, "
+                              f"gamma {Text(Row['Gamma'], '.3f')}, THERM3 {Text(Row['THERM3_C'], '.0f')} °C")
+
+    def UpdateButtons(self):
+        M = self.Main
+        Idle = M.SweepState is None
+        self.StartButton.setEnabled(Idle and self.Valid and not M.Closing and not M.PAScanning)   # connects if needed
+        self.PlasmaButton.setEnabled(M.SweepState == 'waiting')
+        self.StopButton.setEnabled(not Idle and not M.Closing)
+        for Key, Spin in self.Spins.items():
+            Spin.setEnabled(Idle and not (Key.startswith('Spark') and self.NoSpark.isChecked()))
+        self.NoSpark.setEnabled(Idle)
+        self.BrowseButton.setEnabled(Idle)
+        self.DefaultFileButton.setEnabled(Idle and self.OutputFile is not None)
+        for Key in ('Power', 'SparkPower'):   # 500 W only if the PA says it is the 500 W model
+            if self.Spins[Key].maximum() != M.Devices['PAMaxPower']:
+                self.Spins[Key].setMaximum(M.Devices['PAMaxPower'])
+        self.NoPA.setVisible(M.Devices['PA'] is None)
 
 
 def Main():

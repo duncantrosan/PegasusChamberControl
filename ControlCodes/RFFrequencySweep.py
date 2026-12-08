@@ -8,14 +8,19 @@ and pressure by hand before starting.
 
 0. Prints the number of measurements and the estimated sweep time and asks
    Continue? (y/n). Anything but y stops before the PA is touched.
-1. Finds the PA with InitializePa and turns RF on at SparkFrequency / SparkPower,
-   then asks if the plasma is on. Any answer but y turns RF off and stops.
+1. Connects to the PA with InitializePa, unless it is already connected in this
+   console (then it uses that connection and leaves it open at the end).
+   Turns RF on at SparkFrequency / SparkPower and asks if the plasma is on; any
+   answer but y turns RF off and stops. With SparkFrequency (or SparkPower) =
+   None it skips this: light the plasma yourself first and the sweep starts
+   straight away.
 2. Sets the sweep power, then steps the frequency from StartFrequency to
    StopFrequency. At each step it waits DwellTime, reads STAT ReadsPerStep
    times and saves one row per read: forward and reverse power, the reflection
    coefficient Gamma = sqrt(P_rev / P_fwd) and THERM3 first, then every other
    number STAT reports (temperatures, voltages, ...).
-3. Turns RF off and closes the PA port at the end, on an error, or on Ctrl+C.
+3. Turns RF off (and closes the PA port if this script opened it) at the end,
+   on an error, or on Ctrl+C.
 
 @author: lab-admin
 """
@@ -43,12 +48,14 @@ Power = 50               # W delivered power during the sweep (sent as 'pow del'
 DwellTime = 0.2          # s to wait after each frequency change before reading
 ReadsPerStep = 3         # STAT reads saved at each frequency (each read takes about 0.4 s)
 MaxReflectedPower = 100  # W: above this RF is turned off and the sweep stops
-SparkFrequency = 2286    # MHz: RF is turned on here first to light the plasma
+SparkFrequency = 2286    # MHz: RF is turned on here first to light the plasma (None: light it yourself first,
+                         # the script then skips lighting the plasma and starts sweeping straight away)
 SparkPower = 10         # W forward power used to light the plasma
 OutputFile = ConF.DataFolder / time.strftime('output_RFSweep_%Y%m%d_%H%M%S.csv')  # timestamped so runs never overwrite
 OutputFile.parent.mkdir(exist_ok=True)   # DataFrames isn't in git, so a fresh copy won't have it
 
 Frequencies = range(StartFrequency, StopFrequency + 1, StepFrequency)
+LightPlasma = SparkFrequency is not None and SparkPower is not None   # False: you light the plasma yourself
 
 
 def EstimateRunTime(NumSteps, ReadsPerStep, DwellTime, SecondsPerRead=0.45, SecondsPerCommand=0.1):
@@ -75,26 +82,37 @@ EstimatedTime = EstimateRunTime(len(Frequencies), ReadsPerStep, DwellTime)
 Minutes, Seconds = divmod(round(EstimatedTime), 60)
 print(f'{len(Frequencies)} frequencies x {ReadsPerStep} reads = {len(Frequencies) * ReadsPerStep} measurements, '
       f'estimated sweep time {Minutes} min {Seconds} s')
+if not LightPlasma:
+    print('SparkFrequency / SparkPower is None: the plasma is not lit by this script, the sweep starts straight away')
 if input('Continue? (y/n): ').strip().lower() not in ('y', 'yes'):
     raise SystemExit('Sweep cancelled.')
 
-# Connect to the PA (finds every PA and selects them all; the values it returns aren't needed here)
-PA.InitilizePAs()
-if not PA.paList:
-    raise SystemExit('No PA found: check the USB cable and 24 V supply.')
+# Connect to the PA (finds every PA and selects them all; the values it returns aren't needed here),
+# unless it is already connected in this console, e.g. you lit the plasma with InitializePa yourself
+AlreadyConnected = bool(getattr(PA, 'paList', [])) and all(getattr(pa, 'is_open', False) for pa in PA.paList)
+if AlreadyConnected:
+    print('PA already connected: using that connection')
+else:
+    PA.InitilizePAs()
+    if not PA.paList:
+        raise SystemExit('No PA found: check the USB cable and 24 V supply.')
 
 Data = []
 SweepStart = None
 try:
-    # Light the plasma: same steps as PA.SparkPlasmaOnlyPA
-    PA.sendCommand(f'pow for {SparkPower}')
-    PA.sendCommand(f'freq {SparkFrequency}')
-    PA.rfOn()
-    PA.sendCommand('stat')
-    Answer = input(f'\nRF is on at {SparkFrequency} MHz. Is the plasma on? '
-                   'y = start the sweep, anything else = RF off and stop: ')
-    if Answer.strip().lower() not in ('y', 'yes'):
-        raise SystemExit('Sweep not started.')
+    if LightPlasma:
+        # Light the plasma: same steps as PA.SparkPlasmaOnlyPA
+        PA.sendCommand(f'pow for {SparkPower}')
+        PA.sendCommand(f'freq {SparkFrequency}')
+        PA.rfOn()
+        PA.sendCommand('stat')
+        Answer = input(f'\nRF is on at {SparkFrequency} MHz. Is the plasma on? '
+                       'y = start the sweep, anything else = RF off and stop: ')
+        if Answer.strip().lower() not in ('y', 'yes'):
+            raise SystemExit('Sweep not started.')
+    else:
+        Stat = ReadStat()   # just to show what the plasma you lit looks like before sweeping
+        print(f"Plasma lit by you: forward {Stat.get('Forward W')} W, reflected {Stat.get('Reverse W')} W")
 
     # Sweep
     SweepStart = time.perf_counter()
@@ -131,11 +149,12 @@ try:
                                  f"{MaxReflectedPower} W: sweep stopped.")
 
 finally:
-    # Runs even if there is an error or you stop the script: RF off, close the PA port
+    # Runs even if there is an error or you stop the script: RF off, close the PA port if this script opened it
     try:
         PA.rfOff()
     finally:
-        PA.ClosePAs()
+        if not AlreadyConnected:
+            PA.ClosePAs()
         print(f'\nDone. {len(Data)} reads saved to {OutputFile}' if Data else '\nDone. No data saved.')
         if SweepStart is not None:   # compare with the estimate to tune SecondsPerRead
             print(f'Sweep took {time.perf_counter() - SweepStart:.0f} s (estimate was {EstimatedTime:.0f} s)')
