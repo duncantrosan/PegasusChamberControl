@@ -34,7 +34,7 @@ import threading
 import time
 
 # Set Up experiment
-OutputFile = ConF.DataFolder / time.strftime('output_RateOfRise__%Y%m%d_%H%M%S.csv')  # timestamped so runs never overwrite
+OutputFile = ConF.DataFolder / time.strftime('output_RateOfRiseWithLangmuir__%Y%m%d_%H%M%S.csv')  # timestamped so runs never overwrite
 SampleTime = 1  # s between readings
 OutputFile.parent.mkdir(exist_ok=True)   # DataFrames isn't in git, so a fresh copy won't have it
 

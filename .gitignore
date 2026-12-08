@@ -11,3 +11,6 @@ output_*.csv
 # Python cache
 __pycache__/
 *.pyc
+
+# drive file 
+.tmp.driveupload/
