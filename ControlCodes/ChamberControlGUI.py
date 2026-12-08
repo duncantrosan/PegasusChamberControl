@@ -25,6 +25,13 @@ What it does
       plasma myself' skips lighting the plasma and sweeps straight away.
       'Browse...' picks the file name and folder; by default it saves to
       DataFrames/output_RFSweep_<date>_<time>.csv like the script.
+    - 'Frequency sweep experiment...' sets up an experiment in three steps, like
+      the User Inputs of ExperimentCode.py: 1 parameters (gases, flow rates,
+      pressures, gas mix, powers, frequencies), 2 experiment specifics (STAT
+      reads per frequency, waits, lighting the plasma, the folder to save to),
+      3 confirmation with the time estimate. It then runs the RF frequency sweep
+      at every flow, pressure (lowest first), gas mix and power, setting the gas
+      and pressure itself, and saves one CSV per sweep plus one with every read.
 
 It only uses functions that are already in ControlFunctions.py and
 InitializePa.py. One background thread owns all the serial ports, so a reading
@@ -43,6 +50,10 @@ Safety (the same rules as ControlFunctions)
       once (the same limit as MaxReflectedPower in RunExperiment.py).
     - RF sweep: RF goes off at the end, on Stop sweep or RF off, on an error,
       when the window closes, and above the sweep's reflected-power limit.
+    - Experiment: before it starts, every pressure is checked on the curves at
+      every flow and gas mix. The same RF-off rules as the sweep, and 'All gas
+      off' also stops it. At the end (or on a stop) it turns the gas off and
+      opens the valve in steps too, unless that box is unticked.
 
 Run with F5 in Spyder.
 """
@@ -131,6 +142,14 @@ SWEEP_SCRIPT = pathlib.Path(__file__).resolve().with_name('RFFrequencySweep.py')
 SWEEP_FALLBACK = {'StartFrequency': 2400, 'StopFrequency': 2440, 'StepFrequency': 2, 'Power': 50,
                   'DwellTime': 0.2, 'ReadsPerStep': 3, 'MaxReflectedPower': 100,
                   'SparkFrequency': 2286, 'SparkPower': 10}   # only for settings the script doesn't give
+
+# Frequency sweep experiment (Experimental diagnostics tab): the chamber settings at the top of
+# RunExperiment.py are the defaults of its parameter page, the sweep settings come from SWEEP_SCRIPT
+EXPERIMENT_SCRIPT = pathlib.Path(__file__).resolve().with_name('RunExperiment.py')
+EXPERIMENT_FALLBACK = {'FlowRates': [20], 'Pressures': [200, 100], 'Gas1': 'Argon', 'Gas2': 'Nitrogen',
+                       'Gas2Percents': [0, 0.2, 0.4], 'Powers': [20, 30, 40, 50], 'GasSettleTime': 10}
+ALICAT_GAS_NAMES = {'Argon': 'Ar', 'Nitrogen': 'N2', 'Oxygen': 'O2'}   # gas -> name the Alicat reports
+MAX_EXPERIMENT_SWEEPS = 2000   # more sweeps than this is almost certainly a typo in a range
 
 FLOW_COLORS = ['#2f9e44', '#e8590c', '#7048e8', '#1098ad']
 GREEN, RED, GREY = '#2fb344', '#e03131', '#adb5bd'
@@ -322,24 +341,36 @@ class SweepTripped(Exception):
     """A read showed more reflected power than MaxReflectedPower."""
 
 
+def DefaultDataFolder():
+    """DataFrames in the main folder (ConF.DataFolder), where every script saves its data."""
+    return pathlib.Path(getattr(ConF, 'DataFolder', MainFolder / 'DataFrames'))
+
+
+def ScriptSettings(Script):
+    """{name: value} for every plain setting at the top level of a script (Name = a literal), e.g.
+    {'StartFrequency': 2400, 'Pressures': [200, 100], 'Gas1': 'Argon'}. {} if it can't be read."""
+    try:
+        Tree = ast.parse(pathlib.Path(Script).read_text(encoding='utf-8'))
+    except (OSError, SyntaxError, ValueError):
+        return {}
+    Settings = {}
+    for Node in Tree.body:
+        if isinstance(Node, ast.Assign) and len(Node.targets) == 1 and isinstance(Node.targets[0], ast.Name):
+            try:
+                Settings[Node.targets[0].id] = ast.literal_eval(Node.value)
+            except (ValueError, TypeError, SyntaxError):
+                continue   # not a plain value, e.g. CurveFile = ConF.ARGON_CURVE_FILE
+    return Settings
+
+
 def SweepDefaults():
     """The settings at the top of RFFrequencySweep.py (StartFrequency = 2400, ...), so the sweep window
     starts with the same values as the script. Any it can't read come from SWEEP_FALLBACK."""
     Defaults = dict(SWEEP_FALLBACK)
-    try:
-        Tree = ast.parse(SWEEP_SCRIPT.read_text(encoding='utf-8'))
-    except (OSError, SyntaxError, ValueError):
-        return Defaults
-    for Node in Tree.body:
-        if (isinstance(Node, ast.Assign) and len(Node.targets) == 1 and isinstance(Node.targets[0], ast.Name)
-                and Node.targets[0].id in Defaults):
-            try:
-                Value = ast.literal_eval(Node.value)
-            except ValueError:
-                continue
-            Name = Node.targets[0].id
-            if isinstance(Value, (int, float)) or (Value is None and Name in ('SparkFrequency', 'SparkPower')):
-                Defaults[Name] = Value   # None for the spark: you light the plasma yourself
+    for Name, Value in ScriptSettings(SWEEP_SCRIPT).items():
+        if Name in Defaults and (isinstance(Value, (int, float))
+                                 or (Value is None and Name in ('SparkFrequency', 'SparkPower'))):
+            Defaults[Name] = Value   # None for the spark: you light the plasma yourself
     return Defaults
 
 
@@ -351,6 +382,18 @@ def SweepFrequencies(S):
 def SweepEstimate(NumSteps, ReadsPerStep, DwellTime, SecondsPerRead=0.45, SecondsPerCommand=0.1):
     """Rough sweep time in s, not counting lighting the plasma: EstimateRunTime in RFFrequencySweep.py."""
     return 0.5 + NumSteps * (SecondsPerCommand + DwellTime + ReadsPerStep * SecondsPerRead)
+
+
+def SparkPlasma(Hw, Frequency, Power, Who):
+    """RF on at Frequency MHz with Power W forward to light the plasma, the same steps as PA.SparkPlasmaOnlyPA."""
+    Hw.PACommand(f'pow for {Power}')
+    Hw.Post('pa_sent', 'Forward', Power)
+    Hw.PACommand(f'freq {Frequency}')
+    Hw.Post('pa_sent', 'Frequency', Frequency)
+    Hw.Captured(Hw.PA.rfOn)
+    Hw.Tripped = False
+    Hw.Post('rf', True)
+    Hw.Log(f'{Who}: RF on at {Frequency} MHz, {Power} W forward')
 
 
 class SweepJob:
@@ -369,21 +412,51 @@ class SweepJob:
     Each Tick does one whole frequency step, so the gauges are read and queued commands run
     between steps; Stop sweep also stops a step between two reads (Hardware.SweepStop).
     """
+    Name, Title, Window = 'the RF sweep', 'Sweep', 'sweep'   # for messages, and the window that hears about it
 
-    def __init__(self, Settings, OutputFile=None):
-        """OutputFile: the CSV picked with Browse..., or None for the timestamped name in DataFrames."""
+    def __init__(self, Settings, OutputFile=None, Frequencies=None, Arrange=None, OnRead=None):
+        """
+        OutputFile: the CSV picked with Browse..., or None for the timestamped name in DataFrames.
+        The experiment (ExperimentJob) runs one of these at every condition, and also gives
+        Frequencies: a list, used instead of Start/Stop/StepFrequency
+        Arrange(Hw, Row): the row to save instead of Row (the condition's inputs first, then the time,
+                          the chamber readings and the PA's)
+        OnRead(Hw, Row, Stat): called after every read instead of telling the sweep window
+        """
         self.S = dict(Settings)
-        self.Frequencies = list(SweepFrequencies(self.S))
+        self.Frequencies = list(SweepFrequencies(self.S)) if Frequencies is None else list(Frequencies)
         self.Total = len(self.Frequencies) * self.S['ReadsPerStep']
         self.Estimate = SweepEstimate(len(self.Frequencies), self.S['ReadsPerStep'], self.S['DwellTime'])
-        Folder = pathlib.Path(getattr(ConF, 'DataFolder', MainFolder / 'DataFrames'))
-        self.OutputFile = (pathlib.Path(OutputFile) if OutputFile is not None else
-                           Folder / time.strftime('output_RFSweep_%Y%m%d_%H%M%S.csv'))   # timestamped so runs never overwrite
+        self.OutputFile = (pathlib.Path(OutputFile) if OutputFile is not None else   # timestamped so runs never overwrite
+                           DefaultDataFolder() / time.strftime('output_RFSweep_%Y%m%d_%H%M%S.csv'))
+        self.Arrange, self.OnRead = Arrange, OnRead
         self.Data = []
         self.LightPlasma = self.S['SparkFrequency'] is not None and self.S['SparkPower'] is not None
         self.State = 'spark' if self.LightPlasma else 'power'   # spark -> waiting -> power -> step
         self.Step = 0            # index of the next frequency
         self.SweepStart = None   # perf_counter when the sweep power was set
+
+    def PollStat(self):
+        """Should the hardware poll read STAT now? Only while waiting for the plasma: the sweep reads it itself."""
+        return self.State == 'waiting'
+
+    def PlasmaOn(self, Hw):
+        """'Plasma is on: start sweep' was pressed."""
+        self.State = 'power'
+        Hw.Post('sweep', 'running', 'Sweeping...')
+
+    def Summary(self, Why):
+        """How it went, for the log and the sweep window. Why: None when every frequency was done."""
+        Parts = ['Sweep finished, RF off' if Why is None else f'Sweep stopped: {Why}',
+                 f"{len(self.Data)} read{'s' if len(self.Data) != 1 else ''} saved to {self.OutputFile}"
+                 if self.Data else 'No data saved']
+        if self.SweepStart is not None:   # compare with the estimate to tune SecondsPerRead
+            Parts.append(f'Sweep took {time.perf_counter() - self.SweepStart:.0f} s '
+                         f'(estimate was {self.Estimate:.0f} s)')
+        return '. '.join(Parts)
+
+    def Finish(self, Hw, Text, EndActions):
+        """Nothing more to do at the end: every read is already saved and RF is off."""
 
     def ReadStat(self, Hw):
         """One STAT read as {name: number}: ReadStat in RFFrequencySweep.py."""
@@ -400,14 +473,7 @@ class SweepJob:
         """Move the sweep along. True when every frequency is done."""
         S = self.S
         if self.State == 'spark':   # same steps as PA.SparkPlasmaOnlyPA
-            Hw.PACommand(f"pow for {S['SparkPower']}")
-            Hw.Post('pa_sent', 'Forward', S['SparkPower'])
-            Hw.PACommand(f"freq {S['SparkFrequency']}")
-            Hw.Post('pa_sent', 'Frequency', S['SparkFrequency'])
-            Hw.Captured(Hw.PA.rfOn)
-            Hw.Tripped = False
-            Hw.Post('rf', True)
-            Hw.Log(f"Sweep: RF on at {S['SparkFrequency']} MHz, {S['SparkPower']} W forward")
+            SparkPlasma(Hw, S['SparkFrequency'], S['SparkPower'], 'Sweep')
             self.State = 'waiting'
             Hw.Post('sweep', 'waiting', f"RF is on at {S['SparkFrequency']} MHz. Is the plasma on?")
             return False
@@ -446,15 +512,375 @@ class SweepJob:
                 'THERM3_C': Stat.get('THERM3', np.nan),
                 **Stat,   # everything else STAT reports, for reference
             }
+            if self.Arrange:   # the experiment: its inputs first, then the time and the measurements
+                Row = self.Arrange(Hw, Row)
             self.Data.append(Row)
             # SaveData (after every read so nothing is lost if the run stops early)
             pd.DataFrame(self.Data).to_csv(self.OutputFile, index=False)
-            Hw.Post('sweep_read', Row, Stat, len(self.Data), self.Total)
+            if self.OnRead:
+                self.OnRead(Hw, Row, Stat)
+            else:
+                Hw.Post('sweep_read', Row, Stat, len(self.Data), self.Total)
             if Stat.get('Reverse W', 0) > S['MaxReflectedPower']:
-                raise SweepTripped(f"Reflected power {Stat['Reverse W']} W is above "
-                                   f"{S['MaxReflectedPower']} W: sweep stopped")
+                raise SweepTripped(f"reflected power {Stat['Reverse W']} W is above {S['MaxReflectedPower']} W")
         self.Step += 1
         return self.Step >= len(self.Frequencies)
+
+
+# ==========================================
+# Frequency sweep experiment: the RF sweep at every flow, pressure, gas mix and power
+# ==========================================
+def ExperimentDefaults():
+    """Starting values of the experiment window: the chamber settings at the top of RunExperiment.py
+    (FlowRates, Pressures, Gas1, Gas2, Gas2Percents, Powers, GasSettleTime) and the sweep settings
+    of RFFrequencySweep.py (frequencies, reads, waits, lighting the plasma)."""
+    Defaults = dict(EXPERIMENT_FALLBACK)
+    for Name, Value in ScriptSettings(EXPERIMENT_SCRIPT).items():
+        if Name not in Defaults:
+            continue
+        if isinstance(Defaults[Name], list):
+            Good = (isinstance(Value, (list, tuple)) and len(Value) > 0
+                    and all(isinstance(V, (int, float)) for V in Value))
+        elif Name in ('Gas1', 'Gas2'):
+            Good = isinstance(Value, str) or (Name == 'Gas2' and Value is None)
+        else:
+            Good = isinstance(Value, (int, float))
+        if Good:
+            Defaults[Name] = list(Value) if isinstance(Value, tuple) else Value
+    Defaults.update(SweepDefaults())
+    return Defaults
+
+
+def ParseValues(Text):
+    """
+    The numbers typed in a box: '200, 100' -> [200.0, 100.0]. start:stop:step is a range with the
+    stop included ('2400:2440:2' -> 2400, 2402, ..., 2440), start:stop steps by 1, and both can be
+    mixed ('2350, 2400:2440:10'). Square brackets are ignored, so a Python list can be pasted.
+    Raises ValueError saying what is wrong.
+    """
+    Values = []
+    for Part in Text.replace('[', '').replace(']', '').replace(';', ',').split(','):
+        Part = Part.strip()
+        if not Part:
+            continue
+        try:
+            Numbers = [float(N) for N in Part.split(':')]
+        except ValueError:
+            raise ValueError(f"'{Part}' is not a number") from None
+        if len(Numbers) == 1:
+            Values.append(Numbers[0])
+            continue
+        if len(Numbers) > 3:
+            raise ValueError(f"'{Part}': a range is start:stop or start:stop:step")
+        Start, Stop = Numbers[:2]
+        Step = Numbers[2] if len(Numbers) == 3 else 1.0
+        if Step == 0 or (Stop - Start) * Step < 0:
+            raise ValueError(f"'{Part}': the step doesn't go from {Start:g} towards {Stop:g}")
+        Count = int(math.floor((Stop - Start) / Step + 1e-9)) + 1
+        if Count > 1000:
+            raise ValueError(f"'{Part}' gives {Count} values: is the step right?")
+        Values += [round(Start + k * Step, 6) for k in range(Count)]
+    if not Values:
+        raise ValueError('no values')
+    return Values
+
+
+def ShortList(Values, Unit=''):
+    """'100, 200 mTorr', or '2400, 2402, 2404, ..., 2440 MHz   (21 values)' for a long list."""
+    Text = [f'{V:g}' for V in Values]
+    if len(Text) > 8:
+        Text = Text[:3] + ['...'] + Text[-1:]
+    return ', '.join(Text) + (f' {Unit}' if Unit else '') + (f'   ({len(Values)} values)' if len(Values) > 4 else '')
+
+
+def Duration(Seconds):
+    """'1 h 05 min', '12 min 30 s' or '45 s'."""
+    Seconds = int(round(Seconds))
+    if Seconds >= 3600:
+        return f'{Seconds // 3600} h {Seconds % 3600 // 60:02d} min'
+    if Seconds >= 60:
+        return f'{Seconds // 60} min {Seconds % 60:02d} s'
+    return f'{Seconds} s'
+
+
+def ExperimentConditions(Plan):
+    """
+    Every frequency sweep of the experiment in the order it runs, as the loops in ExperimentCode.py:
+    for each flow, each pressure (always lowest first), each gas mix and each power, one sweep.
+    NewSetting: the gas mix or pressure changes before this sweep (the pressure is set again).
+    NewGas: the flow or gas mix changes too (the gas is set and given GasSettleTime).
+    """
+    Conditions, Gas = [], None
+    for Flow in Plan['Flows']:
+        for Pressure in sorted(set(Plan['Pressures'])):
+            for Gas2Percent in Plan['Gas2Percents']:
+                for i, Power in enumerate(Plan['Powers']):
+                    C = {'Flow': Flow, 'Pressure': Pressure, 'Gas2Percent': Gas2Percent, 'Power': Power,
+                         'NewSetting': i == 0, 'NewGas': i == 0 and (Flow, Gas2Percent) != Gas}
+                    Gas = (Flow, Gas2Percent)
+                    Conditions.append(C)
+    return Conditions
+
+
+def PressureSetEstimate(From, To):
+    """Rough s for a pressure set point (PressureJob) from From to To mTorr: the final move and its settling,
+    plus the turbo-protection steps when it comes down from above TURBO_SAFE_PRESSURE_MTORR."""
+    Settle = STABLE_READINGS * POLL_PERIOD + 1   # readings that must agree after each wait
+    Seconds = SETTLE_TIME + Settle
+    Safe = ConF.TURBO_SAFE_PRESSURE_MTORR
+    if From is not None and np.isfinite(From) and From > max(To, Safe) + ConF.MAX_DROP_PER_STEP_MTORR:
+        Steps = math.ceil((From - max(To, Safe)) / ConF.MAX_DROP_PER_STEP_MTORR) - 1
+        Seconds += Steps * (STEP_SETTLE_TIME + Settle)
+    return Seconds
+
+
+def ExperimentTimes(Plan, Conditions, StartPressure=None):
+    """Rough s for each sweep: [(gas change, pressure set point, sweep), ...], not counting lighting the plasma.
+    StartPressure: the chamber now (mTorr), for the first pressure set point."""
+    Sweep = 0.1 + SweepEstimate(len(Plan['Frequencies']), Plan['ReadsPerStep'], Plan['DwellTime'])   # + pow del
+    Pressure, Times = StartPressure, []
+    for C in Conditions:
+        Gas = Plan['GasSettleTime'] + 0.5 if C['NewGas'] else 0
+        Set = PressureSetEstimate(Pressure, C['Pressure']) if C['NewSetting'] else 0
+        if C['NewSetting']:
+            Pressure = C['Pressure']
+        Times.append((Gas, Set, Sweep))
+    return Times
+
+
+def DescribeCondition(Plan, C):
+    """'20 sccm, 100 mTorr, 0.2 % N2, 30 W'."""
+    Gas2 = f", {C['Gas2Percent']:g} % {Plan['Gas2']['gas']}" if Plan['Gas2'] is not None else ''
+    return f"{C['Flow']:g} sccm, {C['Pressure']:g} mTorr{Gas2}, {C['Power']:g} W"
+
+
+class ExperimentJob:
+    """
+    The frequency sweep experiment set up in the experiment window, run by the hardware thread:
+    for each flow, each pressure (lowest first), each gas mix and each power (ExperimentConditions):
+      1. gas: Gas 1 + Gas 2 = the flow, Gas 2 the given % of it (SetGasMix in RunExperiment.py),
+         then GasSettleTime. Skipped when only the pressure or power changes.
+      2. pressure: the same PressureJob as the pressure set point, reading the Gas 1 MFC.
+         Skipped when only the power changes.
+      3. the first time only, light the plasma (as the sweep) and wait for 'Plasma is on',
+         unless it is None (you lit it).
+      4. the RF frequency sweep at this power (a SweepJob): one CSV per sweep in Sweeps/, every
+         read also in ExperimentData.csv. One row per read: every input first, then the time,
+         the chamber readings and the PA's (ArrangeRow).
+    RF goes off at the end and on every stop, as for the sweep. With EndSafe the gas goes off
+    and the valve opens (in steps above 200 mTorr) too, as ShutDown in RunExperiment.py.
+    """
+    Name, Title, Window = 'the frequency sweep experiment', 'Experiment', 'experiment'
+
+    def __init__(self, Plan, StartPressure=None):
+        self.P = dict(Plan)
+        self.Conditions = ExperimentConditions(self.P)
+        self.Estimate = sum(map(sum, ExperimentTimes(self.P, self.Conditions, StartPressure)))
+        self.Total = len(self.Conditions) * len(self.P['Frequencies']) * self.P['ReadsPerStep']
+        self.Folder = (pathlib.Path(self.P['Folder']) if self.P.get('Folder') else   # timestamped so runs never overwrite
+                       DefaultDataFolder() / time.strftime('RFSweepExperiment_%Y%m%d_%H%M%S'))
+        self.OutputFile = self.Folder / 'ExperimentData.csv'
+        self.SweepFolder = self.Folder / 'Sweeps'
+        self.Data = []                      # every read of every sweep
+        self.LightPlasma = self.P['SparkFrequency'] is not None and self.P['SparkPower'] is not None
+        self.Lit = not self.LightPlasma     # None: you lit it before starting
+        self.Index = 0                      # the sweep running, in self.Conditions
+        self.Wait = 0                       # monotonic time the gas has settled
+        self.Pressure = self.Current = None   # the PressureJob / SweepJob running
+        self.SweepStart = None              # perf_counter at the start, for 'took ... (estimate was ...)'
+        self.State = 'begin'   # begin -> next -> gas -> pressure -> (spark -> waiting) -> sweep -> next ...
+
+    def PollStat(self):
+        """Should the hardware poll read STAT now? Yes except while a sweep steps (it reads STAT itself),
+        so the readings and the reflected-power trip keep going while the gas and pressure are set."""
+        return self.Current is None
+
+    def PlasmaOn(self, Hw):
+        """'Plasma is on: start' was pressed."""
+        self.Lit = True
+        self.State = 'sweep'
+        Hw.Post('experiment', 'running', 'Plasma on: sweeping...')
+
+    def Tick(self, Hw):
+        """Move the experiment along: a gas / pressure check, or one frequency of a sweep. True when done."""
+        P, N = self.P, len(self.Conditions)
+        if self.State == 'begin':
+            self.SweepStart = time.perf_counter()
+            self.SweepFolder.mkdir(parents=True, exist_ok=True)   # DataFrames isn't in git, so a fresh copy won't have it
+            self.WriteNotes(Hw)
+            self.State = 'next'
+
+        C = self.Conditions[self.Index]
+        Where = f'Sweep {self.Index + 1} of {N} ({DescribeCondition(P, C)})'
+        if self.State == 'next':
+            Hw.Post('experiment_at', self.Index)
+            if not C['NewSetting']:
+                self.State = 'sweep'
+            elif C['NewGas']:
+                self.SetGas(Hw, C)
+                self.Wait = time.monotonic() + P['GasSettleTime']
+                Hw.Post('experiment', 'running', f"{Where}: gas set, waiting {P['GasSettleTime']:g} s for it to settle")
+                self.State = 'gas'
+                return False
+            else:
+                self.State = 'pressure'
+
+        if self.State == 'gas':
+            if time.monotonic() < self.Wait:
+                return False
+            self.State = 'pressure'
+
+        if self.State == 'pressure':
+            if self.Pressure is None:
+                self.Pressure = PressureJob(C['Pressure'], P['Gas1']['address'])
+                Hw.Post('target', C['Pressure'])   # the dashed line on the pressure plot
+                Hw.Post('experiment', 'running', f"{Where}: setting {C['Pressure']:g} mTorr "
+                                                 '(progress under Pressure set point in the main window)')
+            if not self.Pressure.Tick(Hw):
+                return False
+            self.Pressure = None
+            self.State = 'sweep' if self.Lit else 'spark'
+
+        if self.State == 'spark':   # once, at the first condition
+            SparkPlasma(Hw, P['SparkFrequency'], P['SparkPower'], 'Experiment')
+            self.State = 'waiting'
+            Hw.Post('experiment', 'waiting', f"RF is on at {P['SparkFrequency']} MHz with {P['SparkPower']} W forward. "
+                                             'Is the plasma on?')
+            return False
+
+        if self.State == 'waiting':   # until Hardware.DoSweepPlasmaOn
+            return False
+
+        # 'sweep': one frequency of the sweep at this condition
+        if self.Current is None:
+            Settings = {'Power': int(C['Power']), 'ReadsPerStep': P['ReadsPerStep'], 'DwellTime': P['DwellTime'],
+                        'MaxReflectedPower': P['MaxReflectedPower'], 'SparkFrequency': None, 'SparkPower': None}
+            self.Current = SweepJob(Settings, self.SweepFolder / self.SweepFileName(C), Frequencies=P['Frequencies'],
+                                    Arrange=lambda Hw, Row, C=C: self.ArrangeRow(Hw, Row, C), OnRead=self.OnRead)
+            Hw.Log(f'Experiment: {Where}')
+            Hw.Post('experiment', 'running', f'{Where}: sweeping...')
+        if not self.Current.Tick(Hw):
+            return False
+        self.Current = None
+        self.SaveData(Hw)
+        self.Index += 1
+        if self.Index >= N:
+            return True
+        self.State = 'next'
+        return False
+
+    def SetGas(self, Hw, C):
+        """Total flow C['Flow'] sccm, of which Gas2Percent % is Gas 2 and the rest Gas 1 (SetGasMix in
+        RunExperiment.py)."""
+        Gas2Flow = C['Flow'] * C['Gas2Percent'] / 100
+        ConF.SetGasFlow(Hw.AlicatSer, self.P['Gas1']['address'], C['Flow'] - Gas2Flow)
+        if self.P['Gas2'] is not None:
+            ConF.SetGasFlow(Hw.AlicatSer, self.P['Gas2']['address'], Gas2Flow)
+        Mix = f", {C['Gas2Percent']:g} % {self.P['Gas2']['gas']}" if self.P['Gas2'] is not None else ''
+        Hw.Log(f"Experiment: gas {C['Flow']:g} sccm total{Mix}")
+
+    def SweepFileName(self, C):
+        """'Sweep_003_20sccm_100mTorr_0.2pctN2_30W.csv'."""
+        Gas2 = ''
+        if self.P['Gas2'] is not None:
+            Gas2 = f"_{C['Gas2Percent']:g}pct" + re.sub(r'[^\w.-]', '', str(self.P['Gas2']['gas']))
+        return f"Sweep_{self.Index + 1:03d}_{C['Flow']:g}sccm_{C['Pressure']:g}mTorr{Gas2}_{C['Power']:g}W.csv"
+
+    def ArrangeRow(self, Hw, Row, C):
+        """
+        The row saved for one read: every input first, then the time and the measurements.
+            inputs        Sweep, Flow_sccm, PressureSetpoint_mTorr, Gas1, Gas2, Gas2_Percent,
+                          DeliveredPowerSetpoint_W, Frequency_MHz, Read
+            time          Time
+            chamber       Pressure_Butterfly_mTorr, ValvePosition_percent, <gas>_Flow_sccm for each gas,
+                          the triple gauge if connected (the last poll, at most one frequency step old)
+            PA            ForwardPower_W, ReversePower_W, Gamma, THERM3_C, then everything else STAT reports
+        Row is the row the sweep made (RFFrequencySweep.py's columns).
+        """
+        L = Hw.Latest
+        Inputs = {'Sweep': self.Index + 1, 'Flow_sccm': C['Flow'], 'PressureSetpoint_mTorr': C['Pressure'],
+                  'Gas1': self.P['Gas1']['gas'], 'Gas2': self.P['Gas2']['gas'] if self.P['Gas2'] is not None else None,
+                  'Gas2_Percent': C['Gas2Percent'], 'DeliveredPowerSetpoint_W': Row['DeliveredPowerSetpoint_W'],
+                  'Frequency_MHz': Row['Frequency_MHz'], 'Read': Row['Read'], 'Time': Row['Time']}
+        Chamber = {'Pressure_Butterfly_mTorr': L.get('Pressure', np.nan), 'ValvePosition_percent': L.get('Valve', np.nan)}
+        for Gas in (self.P['Gas1'], self.P['Gas2']):
+            if Gas is not None:
+                Chamber[f"{Gas['gas']}_Flow_sccm"] = L.get('Flows', {}).get(Gas['address'], np.nan)
+        if 'Triple' in L:
+            Chamber[f'Pressure_TripleGauge_{TRIPLE_GAUGE_UNIT}'] = L['Triple']
+        PA = {Key: Value for Key, Value in Row.items() if Key not in Inputs}   # forward, reverse, Gamma, THERM3, STAT
+        return {**Inputs, **Chamber, **PA}
+
+    def OnRead(self, Hw, Row, Stat):
+        self.Data.append(Row)
+        Hw.Post('experiment_read', Row, Stat, len(self.Data), self.Total)
+
+    def SaveData(self, Hw):
+        """Write every read to ExperimentData.csv (after each sweep and at the end; each sweep's own CSV
+        is saved after every read). If the file is open in Excel the save fails: it warns and carries on,
+        the next save writes every row."""
+        if not self.Data:
+            return
+        try:
+            pd.DataFrame(self.Data).to_csv(self.OutputFile, index=False)
+        except PermissionError:
+            Hw.Log(f'!!! Could not save {self.OutputFile.name}: close it in Excel. Nothing is lost, '
+                   'the next save writes every row. !!!')
+
+    def WriteNotes(self, Hw):
+        """Notes.txt in the folder: what this run is ('a': a run in the same folder adds its own section)."""
+        P = self.P
+        Gas2 = 'None' if P['Gas2'] is None else f"{P['Gas2']['gas']} (MFC {P['Gas2']['address']})"
+        Spark = (f"{P['SparkFrequency']} MHz, {P['SparkPower']} W forward" if self.LightPlasma
+                 else 'None (lit by hand before starting)')
+        Lines = [f"Frequency sweep experiment started {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                 f"Notes: {P['Notes']}",
+                 f"Gas 1: {P['Gas1']['gas']} (MFC {P['Gas1']['address']}), Gas 2: {Gas2}",
+                 f"Flow rates (sccm): {', '.join(f'{V:g}' for V in P['Flows'])}",
+                 f"Pressures (mTorr, run lowest first): {', '.join(f'{V:g}' for V in sorted(set(P['Pressures'])))}",
+                 f"Gas 2 (% of the total flow): {', '.join(f'{V:g}' for V in P['Gas2Percents'])}",
+                 f"Delivered powers (W): {', '.join(f'{V:g}' for V in P['Powers'])}",
+                 f"Frequencies (MHz): {', '.join(f'{V:g}' for V in P['Frequencies'])}",
+                 f"STAT reads per frequency: {P['ReadsPerStep']}, wait after each frequency change: "
+                 f"{P['DwellTime']:g} s, stop above {P['MaxReflectedPower']} W reflected",
+                 f"Wait after changing the gas: {P['GasSettleTime']:g} s",
+                 f'Lighting the plasma: {Spark}',
+                 f'Pressure-flow curves: {Hw.CurveFile}',
+                 f'{len(self.Conditions)} sweeps, {self.Total} reads, estimated {Duration(self.Estimate)}',
+                 'At the end: RF off' + (', gas off and the valve opened' if P['EndSafe'] else
+                                         ' (gas and valve left as they are)')]
+        with open(self.Folder / 'Notes.txt', 'a', encoding='utf-8') as File:
+            File.write('\n'.join(Lines) + '\n')
+
+    def Summary(self, Why):
+        """How it went, for the log and the experiment window. Why: None when every sweep was done."""
+        Parts = ['Experiment finished, RF off' if Why is None else f'Experiment stopped: {Why}']
+        Reads = f"{len(self.Data)} read{'s' if len(self.Data) != 1 else ''}"
+        Parts.append(f'{Reads} ({self.Index} of {len(self.Conditions)} sweeps complete) saved in {self.Folder}'
+                     if self.Data else 'No data saved')
+        if self.SweepStart is not None:   # compare with the estimate to tune it
+            Parts.append(f'Took {Duration(time.perf_counter() - self.SweepStart)} '
+                         f'(estimate was {Duration(self.Estimate)})')
+        return '. '.join(Parts)
+
+    def Finish(self, Hw, Text, EndActions):
+        """At the end, on a stop, an error or a trip (RF is already off): save every read, add how it
+        ended to Notes.txt and, with EndSafe, gas off and open the valve, as ShutDown in RunExperiment.py.
+        EndActions False: leave the gas and valve to whoever stopped it (closing the GUI, All gas off)."""
+        self.SaveData(Hw)
+        if self.Folder.exists():
+            try:
+                with open(self.Folder / 'Notes.txt', 'a', encoding='utf-8') as File:
+                    File.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {Text}\n\n")
+            except OSError:
+                pass
+        if EndActions and self.P['EndSafe']:
+            if Hw.AlicatSer is not None:
+                Hw.DoGasOff()
+            if Hw.Butterfly is not None:
+                Hw.Log('Experiment: opening the valve (in steps above '
+                       f'{ConF.TURBO_SAFE_PRESSURE_MTORR} mTorr)')
+                Hw.StartJob(ValveJob(100))
 
 
 # ==========================================
@@ -492,8 +918,9 @@ class Hardware(threading.Thread):
         self.PAMisses = 0           # STAT reads in a row that failed
         self.Tripped = False        # RF was turned off by the reflected-power trip (logged once per trip)
         self.Capturing = None       # list while prints are being collected instead of logged
-        # RF frequency sweep: the SweepJob while one runs, and the flag the window sets for Stop sweep
-        # (read between STAT reads, so a step stops without waiting for its turn in the command queue)
+        # The RF job while one runs: a SweepJob (RF frequency sweep) or an ExperimentJob (frequency sweep
+        # experiment). Only one at a time, as both use the PA. SweepStop is the flag the windows set for
+        # Stop (read between STAT reads, so a step stops without waiting for its turn in the command queue)
         self.Sweep = None
         self.SweepStop = threading.Event()
 
@@ -588,8 +1015,8 @@ class Hardware(threading.Thread):
         if self.AlicatSer is not None:
             R['Flows'] = {M['address']: self.TryRead(f'MFC {M["address"]}', lambda A=M['address']: self.ReadFlow(A))
                           for M in self.MFCs}
-        # While the sweep steps it reads STAT itself (and posts those readings), so no STAT read here then
-        if self.PAText is not None and Start >= self.NextPARead and (self.Sweep is None or self.Sweep.State == 'waiting'):
+        # While a sweep steps it reads STAT itself (and posts those readings), so no STAT read here then
+        if self.PAText is not None and Start >= self.NextPARead and (self.Sweep is None or self.Sweep.PollStat()):
             self.NextPARead = Start + PA_POLL_PERIOD - 0.1   # 0.1 s slack so it keeps step with the poll
             R['PA'] = self.ReadPA()
         self.Latest = R
@@ -665,6 +1092,8 @@ class Hardware(threading.Thread):
         self.Log('Disconnected')
 
     def ClosePorts(self):
+        if isinstance(self.Sweep, ExperimentJob):   # it can't go on without the gas and the valve
+            self.EndSweep('devices disconnected', EndActions=False)
         if self.Job is not None:
             self.Job = None
             self.Post('job', False)
@@ -770,8 +1199,8 @@ class Hardware(threading.Thread):
             self.Log(f'TRIP: reflected power {Reflected:.1f} W is above {PA_REFLECTED_TRIP} W: RF turned off')
         self.Tripped = True
         self.Post('rf', 'tripped')
-        if self.Sweep is not None:   # waiting for the plasma: don't start sweeping with RF off
-            self.EndSweep('Sweep stopped: RF tripped', Tripped=True)
+        if self.Sweep is not None:   # don't go on (or start sweeping) with RF off
+            self.EndSweep('RF tripped', Tripped=True)
 
     def PACommand(self, Command):
         """PA.sendCommand(Command), with the PA's reply in one line of the log."""
@@ -795,7 +1224,11 @@ class Hardware(threading.Thread):
 
     def NoSweep(self):
         if self.Sweep is not None:
-            raise RuntimeError('the RF sweep is using the PA: stop the sweep first')
+            raise RuntimeError(f'{self.Sweep.Name} is using the PA: stop it first')
+
+    def NoExperiment(self):
+        if isinstance(self.Sweep, ExperimentJob):
+            raise RuntimeError('the frequency sweep experiment is setting the gas and pressure: stop it first')
 
     def DoPAForward(self, Watts):
         self.NoSweep()
@@ -818,7 +1251,7 @@ class Hardware(threading.Thread):
         if self.Sweep is not None:
             if On:
                 self.NoSweep()
-            self.EndSweep('Sweep stopped: RF off pressed')   # turns RF off
+            self.EndSweep('RF off pressed')   # turns RF off
             return
         self.Captured(self.PA.rfOn if On else self.PA.rfOff)
         self.Tripped = False
@@ -830,7 +1263,7 @@ class Hardware(threading.Thread):
         if self.PAText is None:
             return
         if self.Sweep is not None:
-            self.EndSweep('Sweep stopped: PA let go')   # turns RF off
+            self.EndSweep('PA let go')   # turns RF off
         try:
             if RFOff:
                 self.Captured(self.PA.rfOff)
@@ -850,7 +1283,7 @@ class Hardware(threading.Thread):
     def DoStartSweep(self, Settings, OutputFile=None):
         try:
             if self.Sweep is not None:
-                raise RuntimeError('a sweep is already running')
+                raise RuntimeError(f'{self.Sweep.Name} is already running')
             if self.PAText is None:   # connects only when no PA is connected yet, never again if one is
                 self.Log('Sweep: no PA connected yet, running Initialize PA first')
                 self.DoInitPA()
@@ -872,16 +1305,50 @@ class Hardware(threading.Thread):
             self.Post('sweep', 'running', 'Sweeping the plasma you lit...')
         self.TickSweep()   # lights the plasma (or sweeps) now, not at the next reading
 
+    # ---------- frequency sweep experiment (ExperimentJob) ----------
+    def DoStartExperiment(self, Plan):
+        try:
+            if self.Sweep is not None:
+                raise RuntimeError(f'{self.Sweep.Name} is already running')
+            if self.Butterfly is None or self.AlicatSer is None:
+                raise RuntimeError('the butterfly valve and the Alicat MFCs must be connected (Rescan devices)')
+            if self.Curves is None:
+                raise RuntimeError('no pressure-flow curves loaded')
+            Found = {M['address'] for M in self.MFCs}
+            for Gas in (Plan['Gas1'], Plan['Gas2']):
+                if Gas is not None and Gas['address'] not in Found:
+                    raise RuntimeError(f"no MFC at address {Gas['address']} any more: Rescan devices")
+            if self.PAText is None:   # connects only when no PA is connected yet, never again if one is
+                self.Log('Experiment: no PA connected yet, running Initialize PA first')
+                self.DoInitPA()
+                if self.PAText is None:
+                    raise RuntimeError('no PA found: check the USB cable and 24 V supply')
+            self.SweepStop.clear()
+            Experiment = ExperimentJob(Plan, StartPressure=self.Latest.get('Pressure'))
+        except Exception as e:
+            self.Post('experiment', 'done', f'Experiment not started: {e}')
+            raise
+        if self.Job is not None:   # the experiment sets the pressure from now on
+            self.Job = None
+            self.Post('job', False)
+            self.Log('Pressure / valve set point cancelled: the experiment sets the pressure')
+        self.Sweep = Experiment
+        self.Log(f'Experiment: {len(Experiment.Conditions)} sweeps, {Experiment.Total} reads, '
+                 f'saving in {Experiment.Folder}')
+        self.Post('experiment', 'running', 'Setting the gas...')
+        self.TickSweep()   # sets the first gas now, not at the next reading
+
+    # ---------- the RF job: a sweep or the experiment ----------
     def DoSweepPlasmaOn(self):
+        """'Plasma is on' in the sweep or experiment window."""
         if self.Sweep is None or self.Sweep.State != 'waiting':
             return
-        self.Sweep.State = 'power'
-        self.Post('sweep', 'running', 'Sweeping...')
+        self.Sweep.PlasmaOn(self)
         self.TickSweep()
 
     def DoSweepStop(self):
         if self.Sweep is not None:
-            self.EndSweep('Sweep stopped')
+            self.EndSweep('Stop pressed')
 
     def TickSweep(self):
         if self.Sweep is None:
@@ -892,15 +1359,16 @@ class Hardware(threading.Thread):
             if self.Sweep.Tick(self):
                 self.EndSweep(None)
         except SweepStopped:
-            self.EndSweep('Sweep stopped')
+            self.EndSweep('Stop pressed')
         except SweepTripped as e:
             self.EndSweep(str(e), Tripped=True)
         except Exception as e:
-            self.EndSweep(f'Sweep stopped: {e}')
+            self.EndSweep(str(e))
 
-    def EndSweep(self, Why, Tripped=False):
-        """RF off, as at the end of RFFrequencySweep.py, and say how it went. Why: None when every
-        frequency was done, else why it stopped early."""
+    def EndSweep(self, Why, Tripped=False, EndActions=True):
+        """End the sweep or experiment: RF off, as at the end of RFFrequencySweep.py, then say how it went.
+        Why: None when it got to the end, else why it stopped early. EndActions: the experiment may also
+        turn the gas off and open the valve (ExperimentJob.Finish)."""
         Sweep, self.Sweep = self.Sweep, None
         if Sweep is None:
             return
@@ -910,15 +1378,14 @@ class Hardware(threading.Thread):
                 self.Tripped = Tripped
                 self.Post('rf', 'tripped' if Tripped else False)
             except Exception as e:
-                self.Log(f'Sweep: RF off failed: {e}')
-        Parts = [Why or 'Sweep finished, RF off',
-                 f'{len(Sweep.Data)} reads saved to {Sweep.OutputFile}' if Sweep.Data else 'No data saved']
-        if Sweep.SweepStart is not None:   # compare with the estimate to tune SecondsPerRead
-            Parts.append(f'Sweep took {time.perf_counter() - Sweep.SweepStart:.0f} s '
-                         f'(estimate was {Sweep.Estimate:.0f} s)')
-        Text = '. '.join(Parts)
+                self.Log(f'{Sweep.Title}: RF off failed: {e}')
+        Text = Sweep.Summary(Why)
         self.Log(Text)
-        self.Post('sweep', 'done', Text)
+        try:
+            Sweep.Finish(self, Text, EndActions)
+        except Exception as e:
+            self.Log(f'{Sweep.Title}: {e}')
+        self.Post(Sweep.Window, 'done', Text)
 
     # ---------- pressure-flow curves ----------
     def LoadCurves(self, File):
@@ -941,24 +1408,30 @@ class Hardware(threading.Thread):
         return f'{len(Flows)} flow{"s" if len(Flows) > 1 else ""}, {Flows[0]:g}-{Flows[-1]:g} sccm'
 
     def DoLoadCurves(self, File):
+        self.NoExperiment()
         if self.Job is not None:
             raise RuntimeError('stop the set point first, then load new curves')
         self.LoadCurves(File)
 
     # ---------- set points ----------
     def DoSetFlow(self, Address, Flow):
+        self.NoExperiment()
         ConF.SetGasFlow(self.AlicatSer, Address, Flow)
         self.Log(f'MFC {Address} set to {Flow:g} sccm')
 
     def DoGasOff(self):
+        if isinstance(self.Sweep, ExperimentJob):   # All gas off during the experiment stops it (RF off)
+            self.EndSweep('All gas off pressed', EndActions=False)
         for M in self.MFCs:
             ConF.SetGasFlow(self.AlicatSer, M['address'], 0)
         self.Log('All gas off')
 
     def DoSetValve(self, Target):
+        self.NoExperiment()
         self.StartJob(ValveJob(Target))
 
     def DoSetPressure(self, Target, Address):
+        self.NoExperiment()
         if self.Curves is None:
             raise RuntimeError('no pressure-flow curves loaded')
         self.Status(f'Setting {Target:g} mTorr...')
@@ -974,8 +1447,8 @@ class Hardware(threading.Thread):
 
     def DoShutdown(self, Safe):
         """Close the GUI. Safe: RF off, gas off, then open the valve (in steps above 200 mTorr) first."""
-        if self.Sweep is not None:   # a sweep always ends with RF off, even with 'Leave as is'
-            self.EndSweep('Sweep stopped: window closed')
+        if self.Sweep is not None:   # a sweep or experiment always ends with RF off, even with 'Leave as is'
+            self.EndSweep('window closed', EndActions=False)   # gas and valve: as chosen below
         self.Job = None
         if Safe and self.PAText is not None:
             self.ClosePA(RFOff=True)
@@ -1059,6 +1532,8 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.PAScanning = False
         self.SweepState = None     # None, or 'starting' / 'waiting' / 'running' while an RF sweep runs
         self.SweepWindow = None    # made the first time 'RF frequency sweep...' is pressed
+        self.ExperimentState = None    # None, or 'starting' / 'waiting' / 'running' while the experiment runs
+        self.ExperimentWindow = None   # made the first time 'Frequency sweep experiment...' is pressed
         self.Target = None
         self.MFCRows, self.FlowLines, self.FlowFound = {}, {}, None
         self.Pictures = LoadStatusPictures()
@@ -1266,6 +1741,8 @@ class ChamberWindow(QtWidgets.QMainWindow):
                                      'Widgets': Widgets}
         Outer.addLayout(Grid)
         self.GasOffButton = QtWidgets.QPushButton('All gas off', clicked=lambda: self.Send('GasOff'))
+        self.GasOffButton.setToolTip('Every MFC to 0 sccm. During the frequency sweep experiment this also stops '
+                                     'it (RF off).')
         Line = QtWidgets.QHBoxLayout()
         Line.addWidget(self.GasOffButton)
         Line.addStretch()
@@ -1319,13 +1796,23 @@ class ChamberWindow(QtWidgets.QMainWindow):
 
     def BuildExperiments(self):
         Group = QtWidgets.QGroupBox('Experiments')
-        Row = QtWidgets.QHBoxLayout(Group)
+        Grid = QtWidgets.QGridLayout(Group)
         self.SweepButton = QtWidgets.QPushButton('RF frequency sweep...', objectName='Primary', clicked=self.OpenSweep)
         self.SweepButton.setToolTip('Opens the RF frequency sweep window (RFFrequencySweep.py)')
-        Row.addWidget(self.SweepButton)
-        Row.addSpacing(10)
-        Row.addWidget(QtWidgets.QLabel('Steps the PA frequency and saves forward and reflected power, Gamma and THERM3 '
-                                       'at every step (the same sweep as RFFrequencySweep.py).', objectName='Caption'), 1)
+        self.ExperimentButton = QtWidgets.QPushButton('Frequency sweep experiment...', objectName='Primary',
+                                                      clicked=self.OpenExperiment)
+        self.ExperimentButton.setToolTip('Opens the experiment window: parameters, experiment specifics, confirmation')
+        for Row, (Button, Text) in enumerate([
+                (self.SweepButton, 'Steps the PA frequency and saves forward and reflected power, Gamma and THERM3 '
+                                   'at every step (the same sweep as RFFrequencySweep.py), at the gas and pressure '
+                                   'set in the main window.'),
+                (self.ExperimentButton, 'Runs that sweep at every flow, pressure (lowest first), gas mix and power '
+                                        'you list, setting the gas and pressure itself (like ExperimentCode.py).')]):
+            Caption = QtWidgets.QLabel(Text, objectName='Caption', wordWrap=True)
+            Grid.addWidget(Button, Row, 0)
+            Grid.addWidget(Caption, Row, 1)
+        Grid.setColumnStretch(1, 1)
+        Grid.setHorizontalSpacing(14)
         return Group
 
     def OpenSweep(self):
@@ -1334,6 +1821,13 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.SweepWindow.show()
         self.SweepWindow.raise_()
         self.SweepWindow.activateWindow()
+
+    def OpenExperiment(self):
+        if self.ExperimentWindow is None:
+            self.ExperimentWindow = ExperimentWindow(self)
+        self.ExperimentWindow.show()
+        self.ExperimentWindow.raise_()
+        self.ExperimentWindow.activateWindow()
 
     def BuildPlots(self):
         Group = QtWidgets.QGroupBox(f'Last {PLOT_WINDOW // 60} minutes')
@@ -1369,7 +1863,7 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.Hw.Commands.put((Name, *Args))
 
     def RFOff(self):
-        if self.SweepState is not None:
+        if self.SweepState is not None or self.ExperimentState is not None:
             self.Hw.SweepStop.set()   # stops a sweep step between two reads, without waiting for the queue
         self.Send('RF', False)
 
@@ -1444,6 +1938,24 @@ class ChamberWindow(QtWidgets.QMainWindow):
                     self.ShowPAReading(Stat)   # the poll doesn't read STAT while the sweep does
                 if self.SweepWindow is not None:
                     self.SweepWindow.ShowRead(Row, Done, Total)
+            elif Kind == 'experiment':   # (state, text): 'waiting', 'running' or 'done'
+                State, Text = Data
+                self.ExperimentState = None if State == 'done' else State
+                if self.ExperimentWindow is not None:
+                    self.ExperimentWindow.ShowState(State, Text)
+                    if State == 'waiting':   # it needs an answer: bring the window back if it was closed
+                        self.OpenExperiment()
+            elif Kind == 'experiment_at':   # the sweep (row of the table) the experiment is on now
+                if self.ExperimentWindow is not None:
+                    self.ExperimentWindow.ShowAt(Data[0])
+            elif Kind == 'experiment_read':   # (row saved, STAT values, reads done, reads in all)
+                Row, Stat, Done, Total = Data
+                if self.Devices['PA'] is not None:
+                    self.ShowPAReading(Stat)   # the poll doesn't read STAT while a sweep does
+                if self.ExperimentWindow is not None:
+                    self.ExperimentWindow.ShowRead(Row, Done, Total)
+            elif Kind == 'target':   # a pressure set point the experiment is going to
+                self.Target = Data[0]
             elif Kind == 'closed':
                 self.HardwareDone = True
                 if self.Closing:
@@ -1583,13 +2095,15 @@ class ChamberWindow(QtWidgets.QMainWindow):
     def UpdateButtons(self):
         D = self.Devices
         Idle = not self.Scanning and not self.Closing
-        Butterfly = Idle and D['Butterfly'] is not None
-        Alicat = Idle and D['Alicat'] is not None
-        PA = Idle and not self.PAScanning and D['PA'] is not None and self.SweepState is None   # the sweep has the PA
-        self.RescanButton.setEnabled(Idle and not self.PAScanning)
-        self.DisconnectButton.setEnabled(Idle and not self.PAScanning and
+        Busy = self.SweepState is not None or self.ExperimentState is not None   # a sweep or the experiment has the PA
+        Experiment = self.ExperimentState is not None   # it also sets the gas and the pressure
+        Butterfly = Idle and D['Butterfly'] is not None and not Experiment
+        Alicat = Idle and D['Alicat'] is not None and not Experiment
+        PA = Idle and not self.PAScanning and D['PA'] is not None and not Busy
+        self.RescanButton.setEnabled(Idle and not self.PAScanning and not Experiment)
+        self.DisconnectButton.setEnabled(Idle and not self.PAScanning and not Experiment and
                                          (Butterfly or Alicat or D['VGC'] is not None or D['PA'] is not None))
-        self.InitPAButton.setEnabled(Idle and not self.PAScanning and self.SweepState is None)
+        self.InitPAButton.setEnabled(Idle and not self.PAScanning and not Busy)
         InitText = 'Initialize PA again' if D['PA'] is not None else 'Initialize PA'
         if self.InitPAButton.text() != InitText:
             self.InitPAButton.setText(InitText)
@@ -1603,14 +2117,16 @@ class ChamberWindow(QtWidgets.QMainWindow):
         for Widget in (self.PressureSpin, self.PressureMFC, self.SetPressureButton):
             Widget.setEnabled(Butterfly and Alicat and self.CurvesLoaded and self.PressureMFC.count() > 0)
         self.StopButton.setEnabled(self.JobRunning)
-        self.GasOffButton.setEnabled(Alicat)
+        self.GasOffButton.setEnabled(Idle and D['Alicat'] is not None)   # during the experiment it also stops it
         Found = {M['address'] for M in D['MFCs']}
         for Address, Row in self.MFCRows.items():   # a Gas row the scan didn't find is greyed out
             for Widget in Row['Widgets']:
                 Widget.setEnabled(Alicat and Address in Found)
-        self.CurveButton.setEnabled(Idle and not self.JobRunning)
+        self.CurveButton.setEnabled(Idle and not self.JobRunning and not Experiment)
         if self.SweepWindow is not None:
             self.SweepWindow.UpdateButtons()
+        if self.ExperimentWindow is not None:
+            self.ExperimentWindow.UpdateButtons()
 
     # ---------- closing ----------
     def AskHowToClose(self):
@@ -1757,7 +2273,7 @@ class SweepWindow(QtWidgets.QDialog):
         return S
 
     def DefaultFolder(self):
-        return pathlib.Path(getattr(ConF, 'DataFolder', MainFolder / 'DataFrames'))
+        return DefaultDataFolder()
 
     def SetOutput(self, File):
         """File: the CSV to save to, or None for the default timestamped name in DataFrames."""
@@ -1826,7 +2342,7 @@ class SweepWindow(QtWidgets.QDialog):
         self.LastRead.setText('')
         self.Status.setText('Starting...')
         self.Main.Send('StartSweep', S, self.OutputFile)
-        self.UpdateButtons()
+        self.Main.UpdateButtons()   # every window: the PA controls and the experiment's Start lock at once
 
     def Stop(self):
         self.Main.Hw.SweepStop.set()   # stops a step between two reads, without waiting for the queue
@@ -1850,7 +2366,8 @@ class SweepWindow(QtWidgets.QDialog):
     def UpdateButtons(self):
         M = self.Main
         Idle = M.SweepState is None
-        self.StartButton.setEnabled(Idle and self.Valid and not M.Closing and not M.PAScanning)   # connects if needed
+        self.StartButton.setEnabled(Idle and self.Valid and not M.Closing and not M.PAScanning   # connects if needed
+                                    and M.ExperimentState is None)
         self.PlasmaButton.setEnabled(M.SweepState == 'waiting')
         self.StopButton.setEnabled(not Idle and not M.Closing)
         for Key, Spin in self.Spins.items():
@@ -1862,6 +2379,520 @@ class SweepWindow(QtWidgets.QDialog):
             if self.Spins[Key].maximum() != M.Devices['PAMaxPower']:
                 self.Spins[Key].setMaximum(M.Devices['PAMaxPower'])
         self.NoPA.setVisible(M.Devices['PA'] is None)
+
+
+class ExperimentWindow(QtWidgets.QDialog):
+    """
+    Frequency sweep experiment, set up in three steps like the User Inputs of ExperimentCode.py:
+      1 Parameters: the gases, and the flow rates, pressures, gas mixes, powers and frequencies to
+        step through. The pressures always run lowest first.
+      2 Experiment specifics: for the frequency sweep, the STAT reads per frequency, the waits,
+        lighting the plasma and the folder the data goes to.
+      3 Confirm and run: every sweep in the order it runs with the time estimate, then Start. The
+        progress shows here while it runs.
+    The experiment runs in the hardware thread (ExperimentJob). Closing this window doesn't stop it.
+    To add another diagnostic later, its settings go on page 2 (BuildSpecifics) in a group of their own.
+    """
+    # (key, name, label, unit, setting in RunExperiment.py) of the boxes on page 1
+    LIST_FIELDS = [
+        ('Flows', 'Flow rates', 'Flow rates (sccm, total of both gases)', 'sccm', 'FlowRates'),
+        ('Pressures', 'Pressures', 'Pressures (mTorr)', 'mTorr', 'Pressures'),
+        ('Gas2Percents', 'Gas 2', 'Gas 2 (% of the total flow)', '%', 'Gas2Percents'),
+        ('Powers', 'Delivered powers', 'Delivered powers (W, pow del)', 'W', 'Powers'),
+        ('Frequencies', 'Frequencies', 'Frequencies (MHz)', 'MHz', None),
+    ]
+    # (setting, caption, low, high, decimals, suffix) on page 2
+    SPECIFIC_FIELDS = [
+        ('ReadsPerStep', 'STAT reads saved per frequency', 1, 50, 0, ''),
+        ('DwellTime', 'Wait after each frequency change', 0, 10, 2, ' s'),
+        ('MaxReflectedPower', 'Stop above reflected power', 1, PA_REFLECTED_TRIP, 0, ' W'),
+        ('GasSettleTime', 'Wait after changing the gas', 0, 600, 0, ' s'),
+    ]
+    PAGE_TITLES = ['Step 1 of 3: Parameters', 'Step 2 of 3: Experiment specifics', 'Step 3 of 3: Confirm and run']
+    FILES_TEXT = ('ExperimentData.csv (one row per read: every input, then the time and the measurements), Sweeps/Sweep_001_'
+                  '<flow>_<pressure>_<gas mix>_<power>.csv (one per sweep, saved after every read) and Notes.txt')
+
+    def __init__(self, Main):
+        super().__init__(Main, objectName='Central')
+        self.Main = Main
+        self.Folder = None          # None: DataFrames/RFSweepExperiment_<date>_<time>, made when it starts
+        self.GasList = None         # the MFCs the gas boxes were filled from
+        self.Values = {}            # page 1 values as read
+        self.Problems = []          # what stops page 1 going on
+        self.Plan = None            # what page 3 shows and Start runs
+        self.setWindowTitle('Frequency sweep experiment')
+        self.Defaults = ExperimentDefaults()
+        Layout = QtWidgets.QVBoxLayout(self)
+        self.Heading = QtWidgets.QLabel(objectName='Medium')
+        Layout.addWidget(self.Heading)
+        self.Pages = QtWidgets.QStackedWidget()
+        for Page in (self.BuildParameters(), self.BuildSpecifics(), self.BuildConfirm()):
+            self.Pages.addWidget(Page)
+        Layout.addWidget(self.Pages, 1)
+
+        Buttons = QtWidgets.QHBoxLayout()
+        self.StopButton = QtWidgets.QPushButton('Stop experiment (RF off)', clicked=self.Stop)
+        self.BackButton = QtWidgets.QPushButton('< Back', clicked=lambda: self.GoTo(self.Pages.currentIndex() - 1))
+        self.NextButton = QtWidgets.QPushButton('Next >', objectName='Primary', clicked=self.Next)
+        self.PlasmaButton = QtWidgets.QPushButton('Plasma is on: start', objectName='Primary',
+                                                  clicked=lambda: self.Main.Send('SweepPlasmaOn'))
+        self.StartButton = QtWidgets.QPushButton('Start experiment', objectName='Primary', clicked=self.Start)
+        Buttons.addWidget(self.StopButton)
+        Buttons.addStretch()
+        for Button in (self.StopButton, self.BackButton, self.NextButton, self.PlasmaButton, self.StartButton):
+            Button.setAutoDefault(False)   # Enter in a box doesn't press a button
+            if Button is not self.StopButton:
+                Buttons.addWidget(Button)
+        Layout.addLayout(Buttons)
+        self.resize(860, 700)
+
+        self.SetFolder(None)
+        self.RefreshGases()
+        self.GoTo(0)
+
+    # ---------- page 1: parameters ----------
+    def BuildParameters(self):
+        D = self.Defaults
+        Page = QtWidgets.QWidget(objectName='Central')
+        Box = QtWidgets.QVBoxLayout(Page)
+
+        Gases = QtWidgets.QGroupBox('Gases (the Alicat MFCs the main window found)')
+        Grid = QtWidgets.QGridLayout(Gases)
+        self.Gas1, self.Gas2 = QtWidgets.QComboBox(), QtWidgets.QComboBox()
+        for Column, (Combo, Caption) in enumerate([(self.Gas1, 'Gas 1: main gas (its flow sets the pressure)'),
+                                                   (self.Gas2, 'Gas 2: mixed in')]):
+            Combo.currentIndexChanged.connect(self.CheckParameters)
+            Grid.addWidget(QtWidgets.QLabel(Caption, objectName='Caption'), 0, Column)
+            Grid.addWidget(Combo, 1, Column)
+        Box.addWidget(Gases)
+
+        Group = QtWidgets.QGroupBox('Conditions to step through')
+        Grid = QtWidgets.QGridLayout(Group)
+        Grid.addWidget(QtWidgets.QLabel('Comma-separated values, e.g. 100, 200. A range is start:stop:step with the stop '
+                                        'included, e.g. 2400:2440:2.', objectName='Caption', wordWrap=True), 0, 0, 1, 3)
+        self.Lists, self.Previews = {}, {}
+        for Row, (Key, Name, Label, Unit, Setting) in enumerate(self.LIST_FIELDS, start=1):
+            if Setting is None:   # frequencies: the range of RFFrequencySweep.py
+                Text = f"{D['StartFrequency']}:{D['StopFrequency']}:{D['StepFrequency']}"
+            else:
+                Text = ', '.join(f'{V:g}' for V in D[Setting])
+            Edit = QtWidgets.QLineEdit(Text)
+            Edit.setToolTip(f'{Setting} in RunExperiment.py' if Setting else
+                            'StartFrequency:StopFrequency:StepFrequency of RFFrequencySweep.py, or a list')
+            Edit.textChanged.connect(self.CheckParameters)
+            Preview = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
+            Grid.addWidget(QtWidgets.QLabel(Label), Row, 0)
+            Grid.addWidget(Edit, Row, 1)
+            Grid.addWidget(Preview, Row, 2)
+            self.Lists[Key], self.Previews[Key] = Edit, Preview
+        Grid.setColumnStretch(1, 2)
+        Grid.setColumnStretch(2, 3)
+        Box.addWidget(Group)
+
+        Box.addWidget(QtWidgets.QLabel('Run order, as in ExperimentCode.py: for each flow, each pressure (lowest first), '
+                                       'each gas mix and each power, one frequency sweep.', objectName='Caption',
+                                       wordWrap=True))
+        self.CurveInfo = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
+        self.ProblemText = QtWidgets.QLabel(wordWrap=True)
+        self.ProblemText.setStyleSheet(f'color: {RED};')
+        Box.addWidget(self.CurveInfo)
+        Box.addWidget(self.ProblemText)
+        Box.addStretch()
+        return Page
+
+    def RefreshGases(self):
+        """When the main window's devices or curves change: fill the gas boxes again from the MFCs it found
+        (starting at Gas1 / Gas2 of RunExperiment.py, Argon and Nitrogen, and keeping what you picked if it
+        is still there), and check page 1 again."""
+        M = self.Main
+        MFCs = [(D['address'], D['gas']) for D in M.Devices['MFCs']]
+        Seen = (MFCs, M.Devices['Butterfly'] is not None, M.Devices['Alicat'] is not None, M.CurvesLoaded,
+                M.Hw.CurveFile, M.Devices['PAMaxPower'])
+        if Seen == getattr(self, 'Seen', None):
+            return
+        self.Seen = Seen
+        if MFCs == self.GasList:
+            self.CheckParameters()
+            return
+        First = not self.GasList   # nothing found before (opened before the scan): start at the defaults
+        self.GasList = MFCs
+        Wanted = {Combo: Combo.currentData() for Combo in (self.Gas1, self.Gas2)}
+        if First:   # the gas names in RunExperiment.py -> what the Alicat reports
+            for Combo, Name in ((self.Gas1, self.Defaults['Gas1']), (self.Gas2, self.Defaults['Gas2'])):
+                Alicat = ALICAT_GAS_NAMES.get(Name, Name or '').lower()
+                Wanted[Combo] = next((A for A, G in MFCs if G.lower() in (Alicat, str(Name).lower())), None)
+        for Combo in (self.Gas1, self.Gas2):
+            Combo.blockSignals(True)
+            Combo.clear()
+            if Combo is self.Gas2:
+                Combo.addItem('None (Gas 1 only)', None)
+            for Address, Gas in MFCs:
+                Combo.addItem(f'{Gas}   (MFC {Address})', Address)
+            Index = Combo.findData(Wanted[Combo]) if Wanted[Combo] is not None else -1
+            Combo.setCurrentIndex(Index if Index >= 0 else 0)
+            Combo.blockSignals(False)
+        if First and self.Gas2.currentData() == self.Gas1.currentData():
+            self.Gas2.setCurrentIndex(0)
+        self.CheckParameters()
+
+    def GasOf(self, Combo):
+        """{'address': 'A', 'gas': 'Ar'} picked in a gas box, or None."""
+        Address = Combo.currentData()
+        Gas = dict(self.GasList or []).get(Address)
+        return None if Address is None or Gas is None else {'address': Address, 'gas': Gas}
+
+    def ReadParameters(self):
+        """The page 1 values ({'Flows': [...], ...}, pressures lowest first) and the problems found."""
+        M = self.Main
+        Values, Problems = {}, []
+        Gas1, Gas2 = self.GasOf(self.Gas1), self.GasOf(self.Gas2)
+        Captions = {Key: Name for Key, Name, *_ in self.LIST_FIELDS}
+        for Key, Caption, Label, Unit, Setting in self.LIST_FIELDS:
+            Edit, Preview = self.Lists[Key], self.Previews[Key]
+            if Key == 'Gas2Percents' and Gas2 is None:
+                Edit.setEnabled(False)
+                Values[Key] = [0.0]
+                Preview.setText('No Gas 2: Gas 1 only')
+                continue
+            Edit.setEnabled(True)
+            try:
+                V = ParseValues(Edit.text())
+            except ValueError as e:
+                Problems.append(f'{Caption}: {e}')
+                Preview.setText('--')
+                continue
+            if Key == 'Pressures':
+                V = sorted(set(V))   # always lowest first
+            Values[Key] = V
+            Preview.setText(ShortList(V, Unit) + ('   (run lowest first)' if Key == 'Pressures' and len(V) > 1 else ''))
+
+        MaxPower, (Low, High) = M.Devices['PAMaxPower'], PA_FREQUENCY_RANGE
+        Limits = {'Flows': (lambda V: 0 < V <= MAX_FLOW, f'between 0 and {MAX_FLOW} sccm'),
+                  'Pressures': (lambda V: V > 0, 'above 0 mTorr'),
+                  'Gas2Percents': (lambda V: 0 <= V < 100, 'from 0 to below 100 %'),
+                  'Powers': (lambda V: 1 <= V <= MaxPower and V == int(V), f'whole watts, 1-{MaxPower} W'),
+                  'Frequencies': (lambda V: Low <= V <= High and V == int(V), f'whole MHz, {Low}-{High} MHz')}
+        for Key, (Good, Text) in Limits.items():
+            Bad = [V for V in Values.get(Key, []) if not Good(V)]
+            if Bad:
+                Problems.append(f"{Captions[Key]}: {ShortList(Bad)} {'is' if len(Bad) == 1 else 'are'} not {Text}")
+        for Key in ('Powers', 'Frequencies'):
+            Values[Key] = [int(V) for V in Values.get(Key, [])]
+
+        # The devices and gases
+        if M.Devices['Butterfly'] is None or M.Devices['Alicat'] is None:
+            Problems.append('Connect the butterfly valve and the Alicat MFCs in the main window (Rescan devices).')
+        if not M.CurvesLoaded or M.Hw.Curves is None:
+            Problems.append('No pressure-flow curves: load them in the main window (Load curves...).')
+        if Gas1 is None:
+            Problems.append('Pick Gas 1.')
+        elif Gas2 is not None and Gas2['address'] == Gas1['address']:
+            Problems.append('Gas 1 and Gas 2 are the same MFC.')
+
+        # Can the valve reach every pressure at every flow and gas mix? The pressure control reads the Gas 1
+        # MFC, so this uses the Gas 1 part of the flow, as RunExperiment.py does before it touches anything.
+        Ready = all(Key in Values for Key in ('Flows', 'Pressures', 'Gas2Percents')) and M.Hw.Curves is not None
+        if Ready and not Problems:
+            Unreachable = []
+            for Flow in Values['Flows']:
+                for Percent in Values['Gas2Percents']:
+                    Gas1Flow = Flow * (100 - Percent) / 100
+                    Mix = f', {Percent:g} % Gas 2' if Gas2 is not None else ''
+                    if Gas1Flow < ConF.MIN_GAS_FLOW:
+                        Unreachable.append(f'{Flow:g} sccm{Mix}: Gas 1 would get {Gas1Flow:.2f} sccm, below '
+                                           f'{ConF.MIN_GAS_FLOW} sccm')
+                        continue
+                    for Pressure in Values['Pressures']:
+                        try:
+                            ConF.FindValvePosition(M.Hw.Curves, Gas1Flow, Pressure)
+                        except ValueError as e:
+                            Unreachable.append(f'{Pressure:g} mTorr at {Flow:g} sccm{Mix}: {e}')
+            Problems += Unreachable[:3] + ([f'...and {len(Unreachable) - 3} more.'] if len(Unreachable) > 3 else [])
+
+        if all(Key in Values for Key, *_ in self.LIST_FIELDS):
+            Sweeps = (len(Values['Flows']) * len(Values['Pressures']) * len(Values['Gas2Percents'])
+                      * len(Values['Powers']))
+            if Sweeps > MAX_EXPERIMENT_SWEEPS:
+                Problems.append(f'{Sweeps} sweeps: more than {MAX_EXPERIMENT_SWEEPS}. Is a range right?')
+        return Values, Problems
+
+    def CheckParameters(self):
+        self.Values, self.Problems = self.ReadParameters()
+        self.ProblemText.setText('\n'.join(self.Problems))
+        Hw = self.Main.Hw
+        if Hw.Curves is not None and Hw.CurveFile is not None:
+            self.CurveInfo.setText(f'Pressure set points use the curves loaded in the main window: {Hw.CurveFile.name} '
+                                   f'({Hw.CurveSummary()}), with the flow of Gas 1. Every pressure is checked on them.')
+        else:
+            self.CurveInfo.setText('')
+        self.UpdateButtons()
+
+    # ---------- page 2: experiment specifics ----------
+    def BuildSpecifics(self):
+        D = self.Defaults
+        Page = QtWidgets.QWidget(objectName='Central')
+        Box = QtWidgets.QVBoxLayout(Page)
+
+        Group = QtWidgets.QGroupBox('RF frequency sweep at every condition (as RFFrequencySweep.py)')
+        Grid = QtWidgets.QGridLayout(Group)
+        self.Spins = {}
+        for i, (Key, Caption, Low, High, Decimals, Suffix) in enumerate(self.SPECIFIC_FIELDS):
+            Row, Column = divmod(i, 3)
+            Spin = self.Main.Spin(Low, High, Decimals, D[Key], Suffix)
+            Spin.setToolTip('GasSettleTime in RunExperiment.py' if Key == 'GasSettleTime' else
+                            f'{Key} in RFFrequencySweep.py')
+            Grid.addWidget(QtWidgets.QLabel(Caption, objectName='Caption'), 2 * Row, Column)
+            Grid.addWidget(Spin, 2 * Row + 1, Column)
+            self.Spins[Key] = Spin
+        self.Spins['MaxReflectedPower'].setToolTip(
+            f'A read above this turns RF off and stops the experiment. At most {PA_REFLECTED_TRIP} W, the trip limit '
+            'of the main window.')
+        Box.addWidget(Group)
+
+        Group = QtWidgets.QGroupBox('Lighting the plasma (once, after the first gas and pressure are set)')
+        Grid = QtWidgets.QGridLayout(Group)
+        for Column, (Key, Caption, Low, High, Decimals, Suffix) in enumerate(SweepWindow.SPARK_FIELDS):
+            Value = SWEEP_FALLBACK[Key] if D[Key] is None else D[Key]   # None: see NoSpark
+            Spin = self.Main.Spin(Low, High, Decimals, Value, Suffix)
+            Spin.setToolTip(f'{Key} in RFFrequencySweep.py')
+            Grid.addWidget(QtWidgets.QLabel(Caption, objectName='Caption'), 0, Column)
+            Grid.addWidget(Spin, 1, Column)
+            self.Spins[Key] = Spin
+        self.NoSpark = QtWidgets.QCheckBox('None: I light the plasma myself before starting (no "Is the plasma on?")')
+        self.NoSpark.setChecked(D['SparkFrequency'] is None or D['SparkPower'] is None)
+        self.NoSpark.toggled.connect(self.UpdateButtons)
+        Grid.addWidget(self.NoSpark, 2, 0, 1, 3)
+        Grid.setColumnStretch(2, 1)
+        Box.addWidget(Group)
+
+        Group = QtWidgets.QGroupBox('Save to')
+        Grid = QtWidgets.QGridLayout(Group)
+        self.FolderLabel = QtWidgets.QLabel(wordWrap=True)
+        self.BrowseButton = QtWidgets.QPushButton('Browse...', clicked=self.BrowseFolder)
+        self.BrowseButton.setToolTip('Pick the folder this experiment saves in (the dialog can make a new one)')
+        self.DefaultFolderButton = QtWidgets.QPushButton('Default folder', clicked=lambda: self.SetFolder(None))
+        self.DefaultFolderButton.setToolTip('Back to a new DataFrames/RFSweepExperiment_<date>_<time> folder')
+        for Button in (self.BrowseButton, self.DefaultFolderButton):
+            Button.setAutoDefault(False)
+        Grid.addWidget(self.FolderLabel, 0, 0)
+        Grid.addWidget(self.BrowseButton, 0, 1, QtCore.Qt.AlignTop)
+        Grid.addWidget(self.DefaultFolderButton, 0, 2, QtCore.Qt.AlignTop)
+        Grid.addWidget(QtWidgets.QLabel(f'Files: {self.FILES_TEXT}.', objectName='Caption', wordWrap=True), 1, 0, 1, 3)
+        self.Notes = QtWidgets.QLineEdit(placeholderText='What is in the chamber etc. Saved in Notes.txt')
+        Grid.addWidget(QtWidgets.QLabel('Notes', objectName='Caption'), 2, 0, 1, 3)
+        Grid.addWidget(self.Notes, 3, 0, 1, 3)
+        Grid.setColumnStretch(0, 1)
+        Box.addWidget(Group)
+
+        Group = QtWidgets.QGroupBox('At the end')
+        Line = QtWidgets.QVBoxLayout(Group)
+        self.EndSafe = QtWidgets.QCheckBox(f'Turn the gas off and open the valve (in steps above '
+                                           f'{ConF.TURBO_SAFE_PRESSURE_MTORR} mTorr), as RunExperiment.py does')
+        self.EndSafe.setChecked(True)
+        Line.addWidget(self.EndSafe)
+        Line.addWidget(QtWidgets.QLabel('Also on Stop, a reflected-power trip or an error. RF always goes off.',
+                                        objectName='Caption'))
+        Box.addWidget(Group)
+        Box.addStretch()
+        return Page
+
+    def SetFolder(self, Folder):
+        """Folder: where the experiment saves, or None for a new DataFrames/RFSweepExperiment_<date>_<time>."""
+        self.Folder = None if Folder is None else pathlib.Path(Folder)
+        self.FolderLabel.setText(f'Saves in {self.FolderText()}')
+        self.UpdateButtons()
+
+    def FolderText(self):
+        return str(DefaultDataFolder() / 'RFSweepExperiment_<date>_<time>') if self.Folder is None else str(self.Folder)
+
+    def BrowseFolder(self):
+        Start = self.Folder or DefaultDataFolder()
+        if not Start.exists():   # DataFrames isn't in git, so a fresh copy won't have it
+            Start = MainFolder
+        Folder = QtWidgets.QFileDialog.getExistingDirectory(self, 'Folder to save the experiment in', str(Start))
+        if Folder:
+            self.SetFolder(Folder)
+
+    # ---------- page 3: confirm and run ----------
+    def BuildConfirm(self):
+        Page = QtWidgets.QWidget(objectName='Central')
+        Box = QtWidgets.QVBoxLayout(Page)
+        self.EstimateLabel = QtWidgets.QLabel(objectName='Status', wordWrap=True)
+        Box.addWidget(self.EstimateLabel)
+        self.Table = QtWidgets.QTableWidget(0, 7)
+        self.Table.setHorizontalHeaderLabels(['Sweep', 'Flow (sccm)', 'Pressure (mTorr)', 'Gas 2 (%)', 'Power (W)',
+                                              'Before the sweep', 'Time'])
+        self.Table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.Table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.Table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.Table.verticalHeader().setVisible(False)
+        self.Table.horizontalHeader().setStretchLastSection(True)
+        Box.addWidget(self.Table, 1)
+        self.Info = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
+        Box.addWidget(self.Info)
+        self.Progress = QtWidgets.QProgressBar(format='%v / %m reads')
+        self.Progress.setValue(0)
+        self.Status = QtWidgets.QLabel('Not started', objectName='Status', wordWrap=True)
+        self.Status.setMinimumHeight(2 * self.Status.fontMetrics().lineSpacing() + 8)
+        self.LastRead = QtWidgets.QLabel('', objectName='Caption', wordWrap=True)
+        for Widget in (self.Progress, self.Status, self.LastRead):
+            Box.addWidget(Widget)
+        return Page
+
+    def MakePlan(self):
+        """Everything the experiment needs (ExperimentJob), from pages 1 and 2."""
+        S = {Key: Spin.value() for Key, Spin in self.Spins.items()}
+        Plan = {Key: list(self.Values[Key]) for Key, *_ in self.LIST_FIELDS}
+        Plan.update(Gas1=self.GasOf(self.Gas1), Gas2=self.GasOf(self.Gas2),
+                    ReadsPerStep=int(round(S['ReadsPerStep'])), DwellTime=S['DwellTime'],
+                    MaxReflectedPower=int(round(S['MaxReflectedPower'])), GasSettleTime=S['GasSettleTime'],
+                    SparkFrequency=None if self.NoSpark.isChecked() else int(round(S['SparkFrequency'])),
+                    SparkPower=None if self.NoSpark.isChecked() else int(round(S['SparkPower'])),
+                    Folder=self.Folder, Notes=self.Notes.text().strip(), EndSafe=self.EndSafe.isChecked())
+        return Plan
+
+    def FillConfirm(self):
+        """Page 3: every sweep in run order with its time, the estimate, and what will happen."""
+        M = self.Main
+        P = self.Plan = self.MakePlan()
+        Conditions = ExperimentConditions(P)
+        Times = ExperimentTimes(P, Conditions, M.Hw.Latest.get('Pressure'))
+        self.Table.setRowCount(len(Conditions))
+        for Row, (C, T) in enumerate(zip(Conditions, Times)):
+            Before = 'gas + pressure' if C['NewGas'] else ('pressure' if C['NewSetting'] else '')
+            Cells = [f'{Row + 1}', f"{C['Flow']:g}", f"{C['Pressure']:g}",
+                     f"{C['Gas2Percent']:g}" if P['Gas2'] is not None else '--', f"{C['Power']:g}", Before,
+                     Duration(sum(T))]
+            for Column, Text in enumerate(Cells):
+                Item = QtWidgets.QTableWidgetItem(Text)
+                Item.setTextAlignment(QtCore.Qt.AlignCenter)
+                self.Table.setItem(Row, Column, Item)
+        self.Table.resizeColumnsToContents()
+        self.Table.clearSelection()
+
+        N, NF, R = len(Conditions), len(P['Frequencies']), P['ReadsPerStep']
+        Gas, Pressure, Sweep = (sum(T[i] for T in Times) for i in range(3))
+        Total = Gas + Pressure + Sweep
+        Finish = time.strftime('%H:%M', time.localtime(time.time() + Total))
+        if M.ExperimentState is None:
+            self.Progress.setRange(0, N * NF * R)
+            self.Progress.setValue(0)
+        self.EstimateLabel.setText(
+            f'{N} sweeps x {NF} frequencies x {R} reads = {N * NF * R} measurements\n'
+            f'Estimated time {Duration(Total)}: sweeps {Duration(Sweep)}, gas changes {Duration(Gas)}, '
+            f'pressure set points {Duration(Pressure)} (rough: a pressure can take longer to settle)\n'
+            f'Finishes around {Finish} if started now' + (', plus the time to light the plasma'
+                                                         if P['SparkFrequency'] is not None else ''))
+
+        Gas2 = 'none' if P['Gas2'] is None else f"{P['Gas2']['gas']} (MFC {P['Gas2']['address']})"
+        Lines = [f"Gas 1: {P['Gas1']['gas']} (MFC {P['Gas1']['address']}),  Gas 2: {Gas2}.  "
+                 f"Frequencies: {ShortList(P['Frequencies'], 'MHz')}."]
+        if P['SparkFrequency'] is not None:
+            Lines.append(f"Once the first gas and pressure are set, RF goes on at {P['SparkFrequency']} MHz with "
+                         f"{P['SparkPower']} W forward and it asks whether the plasma is on.")
+        else:
+            Text = 'Lighting the plasma: None. Light it before starting: the sweeps start once the first pressure is set.'
+            Stat = (M.LastPAStat or {}) if M.Devices['PA'] is not None else {}
+            if np.isfinite(Stat.get('Forward W', math.nan)):
+                Text += f" The PA reads {Stat['Forward W']:.1f} W forward now."
+                if Stat['Forward W'] < 1:
+                    Text += ' Is RF on?'
+            Lines.append(Text)
+        if M.Devices['PA'] is None:
+            Lines.append('No PA is connected yet: it runs Initialize PA first.')
+        if M.JobRunning:
+            Lines.append('The pressure / valve set point running in the main window is cancelled.')
+        Lines.append('At the end, on Stop, a trip or an error: RF off'
+                     + (', gas off and the valve opened (in steps).' if P['EndSafe'] else '; gas and valve left as they are.'))
+        Lines.append(f'Saves in {self.FolderText()}')
+        if self.Folder is not None and (self.Folder / 'ExperimentData.csv').exists():
+            Lines.append(f'{self.Folder.name} already has an ExperimentData.csv: it will be replaced, and sweep files '
+                         'with the same names too.')
+        self.Info.setText('\n'.join(Lines))
+
+    def Next(self):
+        Page = self.Pages.currentIndex()
+        if Page == 0:
+            self.CheckParameters()
+            if self.Problems:
+                return
+        if Page == 1:
+            self.CheckParameters()   # devices may have changed since page 1
+            if self.Problems:
+                self.GoTo(0)
+                return
+            self.FillConfirm()
+        self.GoTo(Page + 1)
+
+    def GoTo(self, Page):
+        self.Pages.setCurrentIndex(max(0, min(Page, 2)))
+        self.Heading.setText(self.PAGE_TITLES[self.Pages.currentIndex()])
+        self.UpdateButtons()
+
+    def Start(self):
+        if self.Plan is None:
+            return
+        self.Main.ExperimentState = 'starting'   # until the hardware thread says how it went
+        N = len(ExperimentConditions(self.Plan)) * len(self.Plan['Frequencies']) * self.Plan['ReadsPerStep']
+        self.Progress.setRange(0, N)
+        self.Progress.setValue(0)
+        self.LastRead.setText('')
+        self.Status.setText('Starting...')
+        self.Main.Send('StartExperiment', self.Plan)
+        self.Main.UpdateButtons()   # every window: gas, pressure, PA and the sweep's Start lock at once
+
+    def Stop(self):
+        self.Main.Hw.SweepStop.set()   # stops a sweep step between two reads, without waiting for the queue
+        self.Main.Send('SweepStop')
+
+    # ---------- progress ----------
+    def ShowState(self, State, Text):
+        self.Status.setText(Text)
+        if State == 'done' and self.Pages.currentIndex() != 2:
+            self.GoTo(2)   # 'not started' shows where the progress goes
+        self.UpdateButtons()
+
+    def ShowAt(self, Index):
+        if Index < self.Table.rowCount():
+            self.Table.selectRow(Index)
+            self.Table.scrollToItem(self.Table.item(Index, 0))
+
+    def ShowRead(self, Row, Done, Total):
+        def Text(Value, Format):
+            return '--' if not np.isfinite(Value) else format(Value, Format)
+        self.Progress.setRange(0, Total)
+        self.Progress.setValue(Done)
+        self.LastRead.setText(f"Last read: sweep {Row['Sweep']}, {Row['Frequency_MHz']} MHz, read {Row['Read']}: "
+                              f"forward {Text(Row['ForwardPower_W'], '.1f')} W, "
+                              f"reflected {Text(Row['ReversePower_W'], '.1f')} W, "
+                              f"gamma {Text(Row['Gamma'], '.3f')}, THERM3 {Text(Row['THERM3_C'], '.0f')} °C, "
+                              f"chamber {Text(Row['Pressure_Butterfly_mTorr'], '.1f')} mTorr")
+
+    def UpdateButtons(self):
+        if not hasattr(self, 'StartButton'):   # still being built
+            return
+        M = self.Main
+        self.RefreshGases()
+        Running = M.ExperimentState is not None
+        Free = not Running and not M.Closing
+        Page = self.Pages.currentIndex()
+        self.BackButton.setVisible(Page > 0)
+        self.BackButton.setEnabled(Free)
+        self.NextButton.setVisible(Page < 2)
+        self.NextButton.setEnabled(Free and not (Page == 0 and self.Problems))
+        self.StartButton.setVisible(Page == 2)
+        self.StartButton.setEnabled(Free and self.Plan is not None and not self.Problems
+                                    and M.SweepState is None and not M.PAScanning)
+        self.PlasmaButton.setVisible(M.ExperimentState == 'waiting')
+        self.StopButton.setVisible(Running)
+        self.StopButton.setEnabled(not M.Closing)
+        for Index in (0, 1):   # nothing changes under a running experiment
+            self.Pages.widget(Index).setEnabled(Free)
+        for Key in ('SparkFrequency', 'SparkPower'):
+            self.Spins[Key].setEnabled(not self.NoSpark.isChecked())
+        if self.Spins['SparkPower'].maximum() != M.Devices['PAMaxPower']:   # 500 W only for the 500 W model
+            self.Spins['SparkPower'].setMaximum(M.Devices['PAMaxPower'])
+        self.DefaultFolderButton.setEnabled(self.Folder is not None)
 
 
 def Main():
