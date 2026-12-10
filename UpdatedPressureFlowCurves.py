@@ -12,10 +12,10 @@ import re
 import time
 
 # Set Up experiment
-ValvePositions = [100,90,80,70,60,50,40,30,20,10,9.5,9,8.5,8,7.5,7,6.5,6,5.5,5,4.5,4,4,3.5,3,2.5,2,1.5,1,0.5]
+ValvePositions = [100,90,80,70,60,50,40,30,20,19.5,19,18.5,18,17.5,17,16.5,16,15.5,15,14.5,14,13.5,13,12.5,12,11.5,11,10.5,10,9.5,9,8.5,8,7.5,7,6.5,6,5.5,5,4.5,4,4,3.5,3,2.5,2,1.5,1,0.5]
 #ValvePositions = [100,90,80]
 MassFlowRates = [5,10,15,20]
-OutputFile = 'output_ArgonFull.csv'
+OutputFile = 'output_ArgonFull_Updated.csv'
 SettleTime = 10      # s to wait after moving the valve before reading pressure
 FlowSettleTime = 10  # s to wait after turning the gas on
 PumpOutTime = 30     # s to wait with the gas off before opening the valve
@@ -85,7 +85,7 @@ try:
         print(f'Curve done. Gas off, waiting {PumpOutTime} s before opening valve...')
         ConF.SetGasFlow(AlicatSer, MFCAddress, 0)
         time.sleep(PumpOutTime)
-        ConF.SetGasFlow(AlicatSer, MFCAddress, 5)
+        ConF.SetValvePosition(ButterflySer, 100)
         time.sleep(PumpOutTime)
         ConF.SetValvePosition(ButterflySer, 100)
 
