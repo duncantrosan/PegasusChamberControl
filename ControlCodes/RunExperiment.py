@@ -8,8 +8,15 @@ the User Inputs, and at every setting saves one row per measurement with:
     always measured   each MFC's flow, butterfly pressure, valve position, and the
                       PA forward / reflected power and reflection coefficient
     the diagnostics   whichever are in Diagnostics, a few columns each. Big data
-                      (a spectrum) goes in its own file and the row keeps its path.
-Rows go to DataFrames/Experiment_<date>_<time>/ExperimentData.csv, saved after every row.
+                      (a spectrum) goes in its own file and the row keeps its path
+                      from the main folder.
+Rows go to DataFiles/<ExperimentName>_<date>_<time>/ExperimentData.csv, saved after every row.
+
+Spectrometer (Ocean Optics OES, as in LAS_OES_Experiment_Plasma_Interuption.py): before the
+plasma is lit, a background at every integration time it may use. Then at every row, with
+SearchIntegrationTime, a quick spectrum picks the integration time that puts the highest peak
+near TargetCounts, the averaged spectrum is taken at it and saved in Spectra/ with that
+integration time's background subtracted too.
 
 Safety
     - The inputs are checked before any hardware is touched: every pressure must
@@ -73,9 +80,16 @@ NData = 3                          # measurements (rows) at every setting
 # Written so far: 'Spectrometer' (Ocean Optics), 'TripleGauge' (INFICON VGC501)
 Diagnostics = ['Spectrometer']
 
-# Spectrometer
-IntegrationTime_us = 30000         # microseconds
+# Spectrometer (Ocean Optics, when 'Spectrometer' is in Diagnostics)
 SpectraToAverage = 3               # spectra averaged into each saved spectrum
+IntegrationTime_us = 30000         # µs: used at every setting if SearchIntegrationTime is False,
+                                   # otherwise only the first guess of the search
+SearchIntegrationTime = True       # True: at every setting, pick the integration time that puts the highest
+                                   # peak near TargetCounts (as in LAS_OES_Experiment_Plasma_Interuption.py)
+TargetCounts = 120000              # counts the highest peak is aimed at (it saturates near 200000)
+IntegrationTimeMin_us = 10000      # µs: the search picks from Min to Max in steps of Step. A background
+IntegrationTimeMax_us = 100000     # (plasma off) is taken at each of them before the plasma is lit,
+IntegrationTimeStep_us = 5000      # so fewer steps = a shorter wait at the start
 
 # RF
 SparkFrequency = 2286              # MHz: RF goes on here first to light the plasma
@@ -89,8 +103,12 @@ RFSettleTime = 0.5                 # s after changing power or frequency, before
 # Pressure-flow curves for Gas1 (the pressure control reads the Gas1 MFC)
 CurveFile = ConF.ARGON_CURVE_FILE
 
-# Output. None: a new folder DataFrames/Experiment_<date>_<time>. To add rows to an earlier
-# run instead, give its file, e.g. ConF.DataFolder / 'Experiment_20261207_140000' / 'ExperimentData.csv'
+# Output: DataFiles/<ExperimentName>_<date>_<time>/ExperimentData.csv in the main folder, spectra in its
+# Spectra folder. The rows keep each spectrum's path from the main folder.
+ExperimentName = 'OES_Experiment'  # name of the folder: letters, numbers, - and _
+AddDateToFolderName = True         # False: DataFiles/<ExperimentName> (stops if it already has data, nothing is overwritten)
+# To add rows to an earlier run instead, give its file, e.g.
+# MainFolder / 'DataFiles' / 'OES_Experiment_20261210_140000' / 'ExperimentData.csv'
 DataFrameToAppend = None
 Notes = ''                         # what is in the chamber etc. Saved in Notes.txt next to the data
 
@@ -98,10 +116,31 @@ Notes = ''                         # what is in the chamber etc. Saved in Notes.
 #%% Check the inputs (no hardware is touched yet)
 ALICAT_GAS_NAMES = {'Argon': 'Ar', 'Nitrogen': 'N2', 'Oxygen': 'O2'}   # gas -> name the Alicat reports
 SUPPORTED_DIAGNOSTICS = ['Spectrometer', 'TripleGauge']   # still to write: 'LangmuirProbe', 'HairpinProbe', 'RGA', 'TDLAS'
+DATA_FILES_FOLDER = MainFolder / 'DataFiles'              # every run gets a folder in here
+SATURATION_COUNTS = 0.9 * 200000   # a spectrum peak at or above this is saturated (as ConF.TakeSpectra)
 
 for Name in Diagnostics:
     if Name not in SUPPORTED_DIAGNOSTICS:
         raise ValueError(f"No diagnostic called '{Name}'. Written so far: {SUPPORTED_DIAGNOSTICS}")
+if (not ExperimentName or ExperimentName != ExperimentName.strip()
+        or any(Character in ExperimentName for Character in '<>:"/\\|?*')):
+    raise ValueError(f"ExperimentName '{ExperimentName}' can't be a folder name: use letters, numbers, - and _")
+if DataFrameToAppend is None and not AddDateToFolderName and (DATA_FILES_FOLDER / ExperimentName / 'ExperimentData.csv').exists():
+    raise ValueError(f'DataFiles/{ExperimentName} already has an ExperimentData.csv: change ExperimentName, set '
+                     'AddDateToFolderName = True, or add to it with DataFrameToAppend')
+if DataFrameToAppend is not None and not pathlib.Path(DataFrameToAppend).exists():
+    raise ValueError(f'DataFrameToAppend: {DataFrameToAppend} is not there')
+
+# Integration times: the ones the search picks from, or just IntegrationTime_us
+if SearchIntegrationTime:
+    if not 0 < IntegrationTimeMin_us <= IntegrationTimeMax_us or IntegrationTimeStep_us <= 0:
+        raise ValueError('Integration time search: needs 0 < IntegrationTimeMin_us <= IntegrationTimeMax_us '
+                         'and IntegrationTimeStep_us > 0')
+    if not 0 < TargetCounts < SATURATION_COUNTS:
+        raise ValueError(f'TargetCounts must be between 0 and {SATURATION_COUNTS:.0f} (saturated)')
+    IntegrationTimes = list(range(int(IntegrationTimeMin_us), int(IntegrationTimeMax_us) + 1, int(IntegrationTimeStep_us)))
+else:
+    IntegrationTimes = [int(IntegrationTime_us)]
 for Gas in [Gas1, Gas2]:
     if Gas is not None and Gas not in ALICAT_GAS_NAMES:
         raise ValueError(f"Unknown gas '{Gas}': add it to ALICAT_GAS_NAMES")
@@ -119,6 +158,10 @@ for Flow in FlowRates:
 
 NRows = len(FlowRates) * len(Pressures) * len(Gas2Percents) * len(Powers) * len(Frequencies) * NData
 print(f'Inputs OK: {NRows} rows to measure')
+if 'Spectrometer' in Diagnostics:
+    print(f'Spectrometer: integration time ' + (f'searched for {TargetCounts:.0f} counts among {len(IntegrationTimes)} '
+          f'times, {IntegrationTimes[0]}-{IntegrationTimes[-1]} us' if SearchIntegrationTime
+          else f'{IntegrationTimes[0]} us') + f', {SpectraToAverage} spectra averaged')
 
 
 #%% Measurements: each returns {column name: value} for the row
@@ -161,19 +204,59 @@ def MeasureRF():
             'PATemperature_C': Stat.get('THERM3', np.nan)}
 
 
-def MeasureSpectrum(Point):
-    """Diagnostic 'Spectrometer': Ocean Optics spectrum (average of SpectraToAverage),
-    saved as Spectra/Spectrum_<point>.csv, also with the background subtracted.
-    The row keeps the file's path from the main folder and the highest count."""
-    Wavelength, Intensity = ConF.TakeAveragedData(Spec, IntegrationTime_us, SpectraToAverage)
-    File = SpectraFolder / f'Spectrum_{Point:04d}.csv'
+def FindIntegrationTime():
+    """
+    The integration time for this setting (SearchIntegrationTime): a quick spectrum at the last time
+    used, scaled so its highest peak would sit at TargetCounts, then the nearest of IntegrationTimes
+    (each has a background). As in LAS_OES_Experiment_Plasma_Interuption.py, but it starts from the
+    last time, so repeats at one setting need no change, and a saturated spectrum is tried again at
+    the shorter time (a saturated peak reads low, so one scaling can still be too long).
+    """
+    global LastIntegrationTime
+    Time = LastIntegrationTime
+    for Try in range(3):
+        _, Intensity, _ = ConF.TakeSpectra(Spec, Time)
+        Peak = float(np.max(Intensity))
+        Ideal = Time * TargetCounts / Peak if Peak > 0 else IntegrationTimes[-1]
+        Best = min(IntegrationTimes, key=lambda T: abs(T - Ideal))
+        Done = Peak < SATURATION_COUNTS or Best >= Time   # not saturated, or already the shortest it can go
+        Time = Best
+        if Done:
+            break
+    LastIntegrationTime = Time
+    return Time
+
+
+def SpectrumFileName(Row):
+    """'Spectrum_0012_20sccm_100mTorr_0.2pctN2_30W_2450MHz_r1.csv': the point first so they sort in run order."""
+    Gas2Text = f"_{Row['Gas2_Percent']:g}pct{ALICAT_GAS_NAMES[Gas2]}" if Gas2 is not None else ''
+    return (f"Spectrum_{Row['Point']:04d}_{Row['Flow_sccm']:g}sccm_{Row['PressureSetpoint_mTorr']:g}mTorr{Gas2Text}_"
+            f"{Row['Power_W']:g}W_{Row['Frequency_MHz']:g}MHz_r{Row['Repeat']}.csv")
+
+
+def FromMainFolder(File):
+    """A file's path from the main folder, e.g. 'DataFiles/OES_Experiment_20261210_140000/Spectra/...csv'
+    (the whole path if it is outside the main folder)."""
+    File = pathlib.Path(File).resolve()
+    return (File.relative_to(MainFolder) if File.is_relative_to(MainFolder) else File).as_posix()
+
+
+def MeasureSpectrum(Row):
+    """Diagnostic 'Spectrometer': Ocean Optics spectrum (average of SpectraToAverage) at the integration
+    time found for this setting (or IntegrationTime_us), saved in Spectra/ with the background of that
+    integration time subtracted too. The row keeps the file's path from the main folder."""
+    Time = FindIntegrationTime() if SearchIntegrationTime else IntegrationTimes[0]
+    Wavelength, Intensity = ConF.TakeAveragedData(Spec, Time, SpectraToAverage)
+    File = SpectraFolder / SpectrumFileName(Row)
     pd.DataFrame({'Wavelength_nm': Wavelength,
                   'Intensity_counts': Intensity,
-                  'BackgroundSubtracted_counts': Intensity - Background}).to_csv(File, index=False)
-    RelativePath = File.relative_to(MainFolder) if File.is_relative_to(MainFolder) else File
-    return {'Spectrum_File': RelativePath.as_posix(),
-            'Spectrum_MaxCounts': float(np.max(Intensity)),
-            'Spectrum_IntegrationTime_us': IntegrationTime_us}
+                  'BackgroundSubtracted_counts': Intensity - Backgrounds[Time]}).to_csv(File, index=False)
+    MaxCounts = float(np.max(Intensity))
+    return {'Spectrum_File': FromMainFolder(File),
+            'Spectrum_IntegrationTime_us': Time,
+            'Spectrum_MaxCounts': MaxCounts,
+            'Spectrum_Saturated': MaxCounts >= SATURATION_COUNTS,
+            'Spectrum_Background_File': FromMainFolder(BackgroundFile)}
 
 
 def MeasureTripleGauge():
@@ -212,14 +295,16 @@ def MeasureAndSave(Settings):
 
     # Diagnostics: one if for each
     if 'Spectrometer' in Diagnostics:
-        Row.update(MeasureSpectrum(Row['Point']))
+        Row.update(MeasureSpectrum(Row))
     if 'TripleGauge' in Diagnostics:
         Row.update(MeasureTripleGauge())
 
     Data.append(Row)
     SaveData()
+    Spectrum = (f", spectrum {Row['Spectrum_MaxCounts']:.0f} counts at {Row['Spectrum_IntegrationTime_us']} us"
+                + (' (SATURATED)' if Row['Spectrum_Saturated'] else '') if 'Spectrometer' in Diagnostics else '')
     print(f"Point {Row['Point']} {Settings}: {Row['Pressure_Butterfly_mTorr']:.1f} mTorr, "
-          f"forward {Row['Forward_W']:.1f} W, reflected {Row['Reflected_W']:.1f} W")
+          f"forward {Row['Forward_W']:.1f} W, reflected {Row['Reflected_W']:.1f} W{Spectrum}")
 
     # Safety: a lot of reflected power usually means the plasma has gone out
     if Row['Reflected_W'] > MaxReflectedPower:
@@ -296,17 +381,25 @@ def ShutDown():
 #%% Output files
 RunStart = time.strftime('%Y%m%d_%H%M%S')
 if DataFrameToAppend is None:
-    OutputFile = ConF.DataFolder / f'Experiment_{RunStart}' / 'ExperimentData.csv'
+    FolderName = f'{ExperimentName}_{RunStart}' if AddDateToFolderName else ExperimentName
+    OutputFile = DATA_FILES_FOLDER / FolderName / 'ExperimentData.csv'
     Data = []                                               # one dict per row
 else:
     OutputFile = pathlib.Path(DataFrameToAppend)
     Data = pd.read_csv(OutputFile).to_dict('records')       # earlier rows first, new rows go after them
 OutputFolder = OutputFile.parent
 SpectraFolder = OutputFolder / 'Spectra'                    # one CSV per spectrum
+BackgroundFile = SpectraFolder / f'Background_{RunStart}.csv'   # plasma off, one column per integration time
 OutputFolder.mkdir(parents=True, exist_ok=True)
-with open(OutputFolder / 'Notes.txt', 'a') as File:         # 'a': each run adds its own section
+with open(OutputFolder / 'Notes.txt', 'a', encoding='utf-8') as File:   # 'a': each run adds its own section
     File.write(f'Run started {RunStart}\nNotes: {Notes}\nDiagnostics: {Diagnostics}\n'
-               f'Pressure curves: {CurveFile}\n\n')
+               f'Pressure curves: {CurveFile}\n')
+    if 'Spectrometer' in Diagnostics:
+        File.write(f'Spectrometer: {SpectraToAverage} spectra averaged, integration time '
+                   + (f'searched for {TargetCounts:.0f} counts among {IntegrationTimeMin_us}-{IntegrationTimeMax_us} us '
+                      f'in {IntegrationTimeStep_us} us steps' if SearchIntegrationTime else f'{IntegrationTime_us} us')
+                   + f'. Background: {FromMainFolder(BackgroundFile)}\n')
+    File.write('\n')
 print(f'Saving to {OutputFile}')
 
 
@@ -347,11 +440,17 @@ try:
         Spec = ConF.ConnectOceanOptics() if ConF.list_devices else None   # list_devices is None without seabreeze
         if Spec is None:
             raise ConnectionError('No Ocean Optics spectrometer found (USB cable? seabreeze installed?)')
-        # Background with the plasma off: saved once, and subtracted from every spectrum
+        # Background with the plasma off at every integration time the run can use: saved once,
+        # and the one at a spectrum's integration time is subtracted from it
         SpectraFolder.mkdir(exist_ok=True)
-        Wavelength, Background = ConF.TakeAveragedData(Spec, IntegrationTime_us, SpectraToAverage)
-        pd.DataFrame({'Wavelength_nm': Wavelength, 'Intensity_counts': Background}).to_csv(
-            SpectraFolder / f'Background_{RunStart}.csv', index=False)
+        print(f'Spectrometer: taking the background (plasma off) at {len(IntegrationTimes)} integration time(s)...')
+        Backgrounds = {}   # integration time (us) -> background counts
+        for Time in IntegrationTimes:
+            Wavelength, Backgrounds[Time] = ConF.TakeAveragedData(Spec, Time, SpectraToAverage)
+        pd.DataFrame({'Wavelength_nm': Wavelength,
+                      **{f'Background_{Time}us_counts': B for Time, B in Backgrounds.items()}}).to_csv(
+            BackgroundFile, index=False)
+        LastIntegrationTime = int(IntegrationTime_us)   # where FindIntegrationTime starts
 
     if 'TripleGauge' in Diagnostics:
         VGCSer = ConF.ConnectToVGC501()

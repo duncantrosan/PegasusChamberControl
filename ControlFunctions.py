@@ -1114,8 +1114,11 @@ def send_command(ser, command):
 ARGON_CURVE_FILE = pathlib.Path(__file__).resolve().parent / 'InputData' / 'output_ArgonFull.csv'
 BUTTERFLY_TO_MTORR = 100         # mTorr = 100 * number in the R5 reply (same as the curve scripts)
 MIN_VALVE_POSITION = 0.5         # % open. HARD STOP: nothing smaller is ever sent to the valve
-MAX_CURVE_VALVE_POSITION = 10    # % open. Above this the curves are too steep and the gauge reads ~0
-MIN_RELIABLE_PRESSURE_MTORR = 5  # butterfly gauge reads about -4 mTorr at base: ignore points below this
+MAX_INTERPOLATED_DROP_MTORR = 10 # a valve step on a curve where the pressure more than halves AND drops by
+                                 # more than this is too coarse to draw a straight line across: the curve
+                                 # stops before it (e.g. 10 -> 20 % in output_ArgonFull.csv: 61 -> 5 mTorr)
+MIN_SCALING_PRESSURE_MTORR = 1   # below this the curve is about the gauge's noise and offset (it reads
+                                 # -4 to 0 mTorr at base), so corrections do not scale by measured/predicted
 TURBO_SAFE_PRESSURE_MTORR = 200  # above this, opening the valve is done in steps
 MAX_DROP_PER_STEP_MTORR = 50     # largest pressure drop allowed in one step while above TURBO_SAFE
 MIN_GAS_FLOW = 0.5               # an MFC reading below this means the gas is off
@@ -1158,23 +1161,28 @@ def LoadPressureFlowCurves(CurveFile=ARGON_CURVE_FILE):
     Load a pressure-flow curve CSV written by UpdatedPressureFlowCurves.py.
 
     Returns {FlowSetpoint: (ValvePositions, Pressures_mTorr)}, valve positions
-    ascending. Repeated valve positions are averaged, only the usable part of each
-    curve is kept (valve 0.5-10 %, pressure >= 5 mTorr), and pressure is made to
-    only go down as the valve opens, so the search always has one answer.
+    ascending. Repeated valve positions are averaged and pressure is made to only
+    go down as the valve opens, so the search always has one answer. There is no
+    fixed limit: each curve is used as far open as it was measured, so the lowest
+    pressure that can be set follows the file. A curve only stops early at a valve
+    step too coarse to interpolate across (MAX_INTERPOLATED_DROP_MTORR). Readings
+    below 0 (the gauge's offset at base pressure) count as 0.
     """
     Data = pd.read_csv(CurveFile)
     Data = Data.dropna(subset=['FlowSetpoint', 'ValvePosition', 'Pressure_Butterfly_mTorr'])
     Data = Data.groupby(['FlowSetpoint', 'ValvePosition'], as_index=False)['Pressure_Butterfly_mTorr'].mean()
-    Keep = ((Data['ValvePosition'] >= MIN_VALVE_POSITION)
-            & (Data['ValvePosition'] <= MAX_CURVE_VALVE_POSITION)
-            & (Data['Pressure_Butterfly_mTorr'] >= MIN_RELIABLE_PRESSURE_MTORR))
-    Data = Data[Keep]
+    Data = Data[Data['ValvePosition'] >= MIN_VALVE_POSITION]
 
     Curves = {}
     for Flow, Curve in Data.groupby('FlowSetpoint'):
         Curve = Curve.sort_values('ValvePosition')
         Valves = Curve['ValvePosition'].to_numpy(dtype=float)
         Pressures = np.minimum.accumulate(Curve['Pressure_Butterfly_mTorr'].to_numpy(dtype=float))
+        Coarse = np.flatnonzero((Pressures[1:] < 0.5 * Pressures[:-1])
+                                & (Pressures[:-1] - Pressures[1:] > MAX_INTERPOLATED_DROP_MTORR))
+        if len(Coarse):   # stop at the last point before the first big jump
+            Valves, Pressures = Valves[:Coarse[0] + 1], Pressures[:Coarse[0] + 1]
+        Pressures = np.maximum(Pressures, 0.0)
         if len(Valves) >= 2:
             Curves[float(Flow)] = (Valves, Pressures)
     if not Curves:
@@ -1214,6 +1222,18 @@ def PredictPressure(Curves, Flow, Valve):
     return float(np.interp(Valve, Valves, Pressures))
 
 
+def CurveRatio(Curves, Flow, Valve, Pressure_mTorr):
+    """
+    How far the chamber is off the curves at this valve position: measured / predicted,
+    kept to 0.5-2. 1 (trust the curve as it is) where the curve predicts less than
+    MIN_SCALING_PRESSURE_MTORR, since near base pressure it is mostly gauge noise.
+    """
+    Predicted = PredictPressure(Curves, Flow, Valve)
+    if not (np.isfinite(Pressure_mTorr) and Predicted >= MIN_SCALING_PRESSURE_MTORR):
+        return 1.0
+    return float(np.clip(Pressure_mTorr / Predicted, 0.5, 2))
+
+
 def FindValvePosition(Curves, Flow, TargetPressure_mTorr):
     """
     Step 2: bisection search for the valve position that gives TargetPressure_mTorr
@@ -1231,8 +1251,8 @@ def FindValvePosition(Curves, Flow, TargetPressure_mTorr):
                          f'below {MIN_VALVE_POSITION} %.')
     if TargetPressure_mTorr < PMin:
         raise ValueError(f'{TargetPressure_mTorr:g} mTorr is below what the curves cover at flow {Flow:.2f} '
-                         f'(lowest {PMin:.1f} mTorr at {Hi:g} %, where the curves stop). Lower the flow, '
-                         f'or measure finer valve steps between 10 and 20 %.')
+                         f'(lowest {PMin:.1f} mTorr at {Hi:g} % open, the most open point the curves can use). '
+                         f'Lower the flow, or measure the curves at finer valve steps above {Hi:g} %.')
 
     while Hi - Lo > 0.005:
         Mid = (Lo + Hi) / 2
@@ -1298,7 +1318,7 @@ def MoveValveSafely(ButterflySer, Curves, Flow, NewValve, Pressure_mTorr, Target
         # Scale the curve by how far off it is at the last known valve position
         if StepValve is None:
             print('Turbo protection: current valve position unknown, first step uses the curve as is')
-        Ratio = 1.0 if StepValve is None else np.clip(Pressure_mTorr / PredictPressure(Curves, Flow, StepValve), 0.5, 2)
+        Ratio = 1.0 if StepValve is None else CurveRatio(Curves, Flow, StepValve, Pressure_mTorr)
         NextValve = FindValvePosition(Curves, Flow, np.clip(StepPressure / Ratio, Pressures[-1], Pressures[0]))
         if StepValve is not None:
             NextValve = max(NextValve, StepValve + 0.1)   # always open at least a little, so it can't stall
@@ -1373,7 +1393,7 @@ def SetButterflyPressureFromData(ButterflySer, AlicatSer, MFCAddress, TargetPres
         Flow = ReadMassFlow(AlicatSer, MFCAddress)
         if Flow < MIN_GAS_FLOW:
             raise RuntimeError(f'Flow dropped to {Flow:.2f} while setting the pressure.')
-        Ratio = float(np.clip(Pressure / PredictPressure(Curves, Flow, Valve), 0.5, 2))
+        Ratio = CurveRatio(Curves, Flow, Valve, Pressure)
         try:
             NewValve = FindValvePosition(Curves, Flow, TargetPressure_mTorr / Ratio)
         except ValueError as e:
