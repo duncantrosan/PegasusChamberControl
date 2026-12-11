@@ -1111,7 +1111,7 @@ def send_command(ser, command):
 # ==========================================
 # Settings
 # ==========================================
-ARGON_CURVE_FILE = pathlib.Path(__file__).resolve().parent / 'InputData' / 'output_ArgonFull.csv'
+ARGON_CURVE_FILE = pathlib.Path(__file__).resolve().parent / 'InputData' / 'output_ArgonFull_updated.csv'   # 0.5 % steps to 20 % open
 BUTTERFLY_TO_MTORR = 100         # mTorr = 100 * number in the R5 reply (same as the curve scripts)
 MIN_VALVE_POSITION = 0.5         # % open. HARD STOP: nothing smaller is ever sent to the valve
 MAX_INTERPOLATED_DROP_MTORR = 10 # a valve step on a curve where the pressure more than halves AND drops by

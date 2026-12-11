@@ -5,10 +5,15 @@ power amplifier.
 
 What it does
     - Scans the COM ports (and USB for an Ocean Optics spectrometer, with seabreeze)
-      and shows which devices are connected, with the
+      and lists the devices (DEVICES, a list that scrolls once there are more than
+      fit) with a light each: green when it is connected and answering, red when it
+      isn't found or stops answering (green again once it answers), and the
       matching picture from GUI_Design/PNGfiles in the top left corner.
     - Reads the butterfly gauge, valve position, triple gauge and every Alicat
       flow once a second, and plots pressure and flow for the last 10 minutes.
+      The triple gauge isn't read while the PA is in use (RF on, or a sweep or
+      experiment running): it doesn't answer with argon flowing, and its ion
+      gauge isn't wanted with the plasma on.
     - Set points: chamber pressure (from a pressure-flow curve CSV: the Argon
       curves in InputData to start with, 'Load curves...' picks another), valve
       position, and the flow of Gas 1-4 (Alicat addresses A-D; the gas each one
@@ -36,6 +41,12 @@ What it does
       3 confirmation with the time estimate. It then runs the RF frequency sweep
       at every flow, pressure (lowest first), gas mix and power, setting the gas
       and pressure itself, and saves one CSV per sweep plus one with every read.
+    - 'OES experiment...' is RunExperiment.py in the GUI (its User Inputs are the
+      defaults), set up in the same three steps: at every flow, pressure (lowest
+      first), gas mix, power and frequency it takes NData measurements, each a STAT
+      read and an Ocean Optics spectrum (integration time searched as in
+      RunExperiment.py). The background is taken at the end, once RF is off. The
+      data has the same columns as the frequency sweep experiment's.
 
 It only uses functions that are already in ControlFunctions.py and
 InitializePa.py. One background thread owns all the serial ports, so a reading
@@ -54,8 +65,9 @@ Safety (the same rules as ControlFunctions)
       once (the same limit as MaxReflectedPower in RunExperiment.py).
     - RF sweep: RF goes off at the end, on Stop sweep or RF off, on an error,
       when the window closes, and above the sweep's reflected-power limit.
-    - Experiment: before it starts, every pressure is checked on the curves at
-      every flow and gas mix. The same RF-off rules as the sweep, and 'All gas
+    - Experiments (frequency sweep and OES): before one starts, every pressure is
+      checked on the curves at every flow and gas mix, and it won't start while a
+      device it needs is red. The same RF-off rules as the sweep, and 'All gas
       off' also stops it. At the end (or on a stop) it turns the gas off and
       opens the valve in steps too, unless that box is unticked.
 
@@ -110,6 +122,21 @@ STATUS_PICTURES = {
 }
 PICTURE_SIZE = (330, 290)    # px shown in the top left corner
 
+# Device list on the Chamber control tab, in this order: (key, name, text when it isn't found). It scrolls once
+# there are more than fit. To add a device: a line here, its connect in Hardware.DoConnect, its text in
+# Hardware.PostDevices and, if it is read every poll, its reads in Hardware.Poll through TryRead('<key>', ...):
+# its light then goes red when it stops answering and green again when it answers.
+DEVICES = [
+    ('Butterfly', 'Butterfly valve (Nor-Cal APC)', 'Not found'),
+    ('Alicat', 'Alicat mass flow controllers', 'Not found'),
+    ('VGC', 'Triple gauge (INFICON VGC501)', 'Not found'),
+    ('Spectrometer', 'Spectrometer (Ocean Optics)', 'Not found (USB cable? seabreeze installed?)'),
+    ('PA', 'RF power amplifier', 'Not found: check the USB cable and 24 V supply'),
+]
+DEVICE_NAMES = {Key: Name for Key, Name, _ in DEVICES}
+SPEC_CHECK_PERIOD = 5        # s between checks that the spectrometer still answers (it isn't read every poll)
+SPEC_CHECK_TIME_US = 10000   # integration time that check sends it (every spectrum sets its own first)
+
 POLL_PERIOD = 0.5            # s between readings
 PLOT_WINDOW = 300            # s of history in the plots
 TRIPLE_GAUGE_UNIT = 'Torr'   # whatever unit the VGC501 is set to
@@ -160,6 +187,11 @@ SATURATION_COUNTS = 0.9 * 200000   # a spectrum peak at or above this is saturat
 SPECTRUM_READS = 4                 # detector reads in each ConF.TakeSpectra (it reads 4 times, keeping the last)
 ALICAT_GAS_NAMES = {'Argon': 'Ar', 'Nitrogen': 'N2', 'Oxygen': 'O2'}   # gas -> name the Alicat reports
 MAX_EXPERIMENT_SWEEPS = 2000   # more sweeps than this is almost certainly a typo in a range
+
+# OES experiment (Experimental diagnostics tab): RunExperiment.py in the GUI. The User Inputs at the top of
+# RunExperiment.py are the defaults of its window; these only for settings the script doesn't give
+OES_FALLBACK = {**EXPERIMENT_FALLBACK, 'Frequencies': [2450, 2400, 2350], 'NData': 3, 'RFSettleTime': 0.5,
+                'SparkFrequency': 2286, 'SparkPower': 100, 'MaxReflectedPower': 100}
 
 FLOW_COLORS = ['#2f9e44', '#e8590c', '#7048e8', '#1098ad']
 GREEN, RED, GREY = '#2fb344', '#e03131', '#adb5bd'
@@ -389,9 +421,27 @@ def SweepFrequencies(S):
     return range(S['StartFrequency'], S['StopFrequency'] + 1, S['StepFrequency'])
 
 
-def SweepEstimate(NumSteps, ReadsPerStep, DwellTime, SecondsPerRead=0.45, SecondsPerCommand=0.1):
-    """Rough sweep time in s, not counting lighting the plasma: EstimateRunTime in RFFrequencySweep.py."""
-    return 0.5 + NumSteps * (SecondsPerCommand + DwellTime + ReadsPerStep * SecondsPerRead)
+# Time estimates, calibrated on RFSweepExperiment_20261210_085620 (16 sweeps of 51 frequencies x 3 reads):
+# a STAT read (and the saves after it) took 0.41 s, and between two frequencies the hardware thread polls
+# every gauge, which took about 1.5 s with all of them answering: 2.86 s per frequency in all. A gauge that
+# stops answering makes every poll wait for its timeout (the triple gauge stopped 2 min in: 2 s more per
+# frequency, 4.86 s), so the estimates use how long the hardware thread's latest polls took (PollSeconds).
+# The triple gauge isn't read at all now while the PA is in use, so it isn't counted in those polls.
+SECONDS_PER_READ = 0.41          # s per STAT read in a sweep
+SECONDS_PER_COMMAND = 0.1        # s per PA command (freq, pow del)
+POLL_SECONDS = 1.5               # s one poll of the gauges takes, used until the hardware thread has timed some
+RecentPolls = deque(maxlen=20)   # s the latest polls of the gauges took (Hardware.Poll)
+
+
+def PollSeconds():
+    """Typical s one poll of the gauges takes: the median of the latest ones, or POLL_SECONDS before any."""
+    return float(np.median(RecentPolls)) if RecentPolls else POLL_SECONDS
+
+
+def SweepEstimate(NumSteps, ReadsPerStep, DwellTime):
+    """Rough sweep time in s, not counting lighting the plasma: 0.5 s after pow del, then for each frequency
+    the gauge poll between steps, the freq command, DwellTime and the STAT reads."""
+    return 0.5 + NumSteps * (PollSeconds() + SECONDS_PER_COMMAND + DwellTime + ReadsPerStep * SECONDS_PER_READ)
 
 
 def SparkPlasma(Hw, Frequency, Power, Who):
@@ -424,10 +474,11 @@ class SweepJob:
     """
     Name, Title, Window = 'the RF sweep', 'Sweep', 'sweep'   # for messages, and the window that hears about it
 
-    def __init__(self, Settings, OutputFile=None, Frequencies=None, Arrange=None, OnRead=None, AfterStep=None):
+    def __init__(self, Settings, OutputFile=None, Frequencies=None, Arrange=None, OnRead=None, AfterStep=None,
+                 AfterRead=None):
         """
         OutputFile: the CSV picked with Browse..., or None for the timestamped name in DataFrames.
-        The experiment (ExperimentJob) runs one of these at every condition, and also gives
+        The experiments (ExperimentJob, OESJob) run one of these at every condition, and also give
         Frequencies: a list, used instead of Start/Stop/StepFrequency
         Arrange(Hw, Row): the row to save instead of Row (the condition's inputs first, then the time,
                           the chamber readings and the PA's)
@@ -435,6 +486,9 @@ class SweepJob:
         AfterStep(Hw, Freq): called after the STAT reads of each frequency (so the reflected-power check
                           comes first), e.g. to take a spectrum. The {column: value} it returns is added
                           to every row of that frequency.
+        AfterRead(Hw, Freq, Read): called after each STAT read instead (the OES experiment's spectrum), not
+                          when that read is over MaxReflectedPower or Stop was pressed during it. The
+                          {column: value} it returns is added to that read's row before it is saved.
         """
         self.S = dict(Settings)
         self.Frequencies = list(SweepFrequencies(self.S)) if Frequencies is None else list(Frequencies)
@@ -442,7 +496,7 @@ class SweepJob:
         self.Estimate = SweepEstimate(len(self.Frequencies), self.S['ReadsPerStep'], self.S['DwellTime'])
         self.OutputFile = (pathlib.Path(OutputFile) if OutputFile is not None else   # timestamped so runs never overwrite
                            DefaultDataFolder() / time.strftime('output_RFSweep_%Y%m%d_%H%M%S.csv'))
-        self.Arrange, self.OnRead, self.AfterStep = Arrange, OnRead, AfterStep
+        self.Arrange, self.OnRead, self.AfterStep, self.AfterRead = Arrange, OnRead, AfterStep, AfterRead
         self.Data = []
         self.LightPlasma = self.S['SparkFrequency'] is not None and self.S['SparkPower'] is not None
         self.State = 'spark' if self.LightPlasma else 'power'   # spark -> waiting -> power -> step
@@ -463,7 +517,7 @@ class SweepJob:
         Parts = ['Sweep finished, RF off' if Why is None else f'Sweep stopped: {Why}',
                  f"{len(self.Data)} read{'s' if len(self.Data) != 1 else ''} saved to {self.OutputFile}"
                  if self.Data else 'No data saved']
-        if self.SweepStart is not None:   # compare with the estimate to tune SecondsPerRead
+        if self.SweepStart is not None:   # compare with the estimate to tune SECONDS_PER_READ / POLL_SECONDS
             Parts.append(f'Sweep took {time.perf_counter() - self.SweepStart:.0f} s '
                          f'(estimate was {self.Estimate:.0f} s)')
         return '. '.join(Parts)
@@ -528,6 +582,11 @@ class SweepJob:
             }
             if self.Arrange:   # the experiment: its inputs first, then the time and the measurements
                 Row = self.Arrange(Hw, Row)
+            Tripped = Stat.get('Reverse W', 0) > S['MaxReflectedPower']
+            # OES experiment: a spectrum with every read, unless this read tripped (the plasma has probably gone
+            # out) or Stop was pressed during it (then the read is saved without one and the sweep stops)
+            if self.AfterRead and not Tripped and not Hw.SweepStop.is_set():
+                Row.update(self.AfterRead(Hw, Freq, Read))
             self.Data.append(Row)
             StepRows.append(Row)
             # SaveData (after every read so nothing is lost if the run stops early)
@@ -536,7 +595,7 @@ class SweepJob:
                 self.OnRead(Hw, Row, Stat)
             else:
                 Hw.Post('sweep_read', Row, Stat, len(self.Data), self.Total)
-            if Stat.get('Reverse W', 0) > S['MaxReflectedPower']:
+            if Tripped:
                 raise SweepTripped(f"reflected power {Stat['Reverse W']} W is above {S['MaxReflectedPower']} W")
         if self.AfterStep:
             if Hw.SweepStop.is_set():
@@ -552,12 +611,11 @@ class SweepJob:
 # ==========================================
 # Frequency sweep experiment: the RF sweep at every flow, pressure, gas mix and power
 # ==========================================
-def ExperimentDefaults():
-    """Starting values of the experiment window: the chamber settings at the top of RunExperiment.py
-    (FlowRates, Pressures, Gas1, Gas2, Gas2Percents, Powers, GasSettleTime) and the sweep settings
-    of RFFrequencySweep.py (frequencies, reads, waits, lighting the plasma)."""
-    Defaults = dict(EXPERIMENT_FALLBACK)
-    for Name, Value in ScriptSettings(EXPERIMENT_SCRIPT).items():
+def ScriptDefaults(Script, Fallback):
+    """Fallback, with each of its settings that Script gives in a form that can be used: a list of numbers,
+    a gas name (Gas2 may be None), a number (SparkFrequency / SparkPower may be None: you light the plasma)."""
+    Defaults = dict(Fallback)
+    for Name, Value in ScriptSettings(Script).items():
         if Name not in Defaults:
             continue
         if Name == 'Diagnostics':   # names, e.g. ['Spectrometer']
@@ -567,11 +625,31 @@ def ExperimentDefaults():
                     and all(isinstance(V, (int, float)) for V in Value))
         elif Name in ('Gas1', 'Gas2'):
             Good = isinstance(Value, str) or (Name == 'Gas2' and Value is None)
+        elif Name in ('SparkFrequency', 'SparkPower'):
+            Good = Value is None or isinstance(Value, (int, float))
         else:
             Good = isinstance(Value, (int, float))
         if Good:
             Defaults[Name] = list(Value) if isinstance(Value, tuple) else Value
+    return Defaults
+
+
+def ExperimentDefaults():
+    """Starting values of the experiment window: the chamber settings at the top of RunExperiment.py
+    (FlowRates, Pressures, Gas1, Gas2, Gas2Percents, Powers, GasSettleTime) and the sweep settings
+    of RFFrequencySweep.py (frequencies, reads, waits, lighting the plasma)."""
+    Defaults = ScriptDefaults(EXPERIMENT_SCRIPT, EXPERIMENT_FALLBACK)
     Defaults.update(SweepDefaults())
+    return Defaults
+
+
+def OESDefaults():
+    """Starting values of the OES experiment window: the User Inputs at the top of RunExperiment.py (FlowRates,
+    Pressures, Gas1, Gas2, Gas2Percents, Powers, Frequencies, NData, the spectrometer, SparkFrequency,
+    SparkPower, MaxReflectedPower, GasSettleTime, RFSettleTime). NData and RFSettleTime come back as
+    ReadsPerStep and DwellTime, the names the experiment uses for them."""
+    Defaults = ScriptDefaults(EXPERIMENT_SCRIPT, OES_FALLBACK)
+    Defaults['ReadsPerStep'], Defaults['DwellTime'] = Defaults.pop('NData'), Defaults.pop('RFSettleTime')
     return Defaults
 
 
@@ -649,7 +727,7 @@ def ExperimentConditions(Plan):
 def PressureSetEstimate(From, To):
     """Rough s for a pressure set point (PressureJob) from From to To mTorr: the final move and its settling,
     plus the turbo-protection steps when it comes down from above TURBO_SAFE_PRESSURE_MTORR."""
-    Settle = STABLE_READINGS * POLL_PERIOD + 1   # readings that must agree after each wait
+    Settle = STABLE_READINGS * max(POLL_PERIOD, PollSeconds()) + 1   # readings that must agree after each wait
     Seconds = SETTLE_TIME + Settle
     Safe = ConF.TURBO_SAFE_PRESSURE_MTORR
     if From is not None and np.isfinite(From) and From > max(To, Safe) + ConF.MAX_DROP_PER_STEP_MTORR:
@@ -683,10 +761,11 @@ def FromMainFolder(File):
 def ExperimentTimes(Plan, Conditions, StartPressure=None):
     """Rough s for each sweep: [(gas change, pressure set point, sweep), ...], not counting lighting the plasma.
     StartPressure: the chamber now (mTorr), for the first pressure set point. The sweep includes the
-    spectra (one per frequency) with the spectrometer."""
+    spectra with the spectrometer: one per frequency, or one per read in the OES experiment."""
     Sweep = 0.1 + SweepEstimate(len(Plan['Frequencies']), Plan['ReadsPerStep'], Plan['DwellTime'])   # + pow del
     if Plan.get('Spectrometer'):
-        Sweep += len(Plan['Frequencies']) * SpectrumEstimate(Plan)
+        PerFrequency = Plan['ReadsPerStep'] if Plan.get('SpectrumEvery') == 'read' else 1
+        Sweep += len(Plan['Frequencies']) * PerFrequency * SpectrumEstimate(Plan)
     Pressure, Times = StartPressure, []
     for C in Conditions:
         Gas = Plan['GasSettleTime'] + 0.5 if C['NewGas'] else 0
@@ -746,8 +825,11 @@ class ExperimentJob:
     off (so it also works when you lit the plasma yourself), and subtracted into each spectrum file.
     RF goes off at the end and on every stop, as for the sweep. With EndSafe the gas goes off
     and the valve opens (in steps above 200 mTorr) too, as ShutDown in RunExperiment.py.
+    OESJob is this with a spectrum at every read instead (Plan['SpectrumEvery'] = 'read').
     """
-    Name, Title, Window = 'the frequency sweep experiment', 'Experiment', 'experiment'
+    Name, Title, Window = 'the frequency sweep experiment', 'Experiment', 'experiment'   # for messages
+    Heading = 'Frequency sweep experiment'   # first line of its section in Notes.txt
+    FOLDER_PREFIX = 'RFSweepExperiment'      # new folders: DataFrames/RFSweepExperiment_<date>_<time>
 
     def __init__(self, Plan, StartPressure=None):
         self.P = dict(Plan)
@@ -760,14 +842,15 @@ class ExperimentJob:
             self.Folder = self.OutputFile.parent
         else:
             self.Folder = (pathlib.Path(self.P['Folder']) if self.P.get('Folder') else   # timestamped so runs never overwrite
-                           DefaultDataFolder() / time.strftime('RFSweepExperiment_%Y%m%d_%H%M%S'))
+                           DefaultDataFolder() / time.strftime(f'{self.FOLDER_PREFIX}_%Y%m%d_%H%M%S'))
             self.OutputFile = self.Folder / 'ExperimentData.csv'
             self.Previous, LastSweep = None, 0
         self.FirstSweep = LastSweep + 1     # the number this run's first sweep gets
         self.SweepFolder = self.Folder / 'Sweeps'
         self.Data = []                      # every read of every sweep of this run
-        # Spectrometer
+        # Spectrometer: a spectrum after the reads of every frequency, or after every read (the OES experiment)
         self.Spectra = bool(self.P.get('Spectrometer'))
+        self.EveryRead = self.Spectra and self.P.get('SpectrumEvery') == 'read'
         self.SpectraFolder = self.Folder / 'Spectra'
         self.RunStamp = time.strftime('%Y%m%d_%H%M%S')   # names this run's background file
         if self.Spectra:
@@ -839,7 +922,7 @@ class ExperimentJob:
             self.State = 'sweep' if self.Lit else 'spark'
 
         if self.State == 'spark':   # once, at the first condition
-            SparkPlasma(Hw, P['SparkFrequency'], P['SparkPower'], 'Experiment')
+            SparkPlasma(Hw, P['SparkFrequency'], P['SparkPower'], self.Title)
             self.State = 'waiting'
             Hw.Post('experiment', 'waiting', f"RF is on at {P['SparkFrequency']} MHz with {P['SparkPower']} W forward. "
                                              'Is the plasma on?')
@@ -854,8 +937,9 @@ class ExperimentJob:
                         'MaxReflectedPower': P['MaxReflectedPower'], 'SparkFrequency': None, 'SparkPower': None}
             self.Current = SweepJob(Settings, self.SweepFolder / self.SweepFileName(C), Frequencies=P['Frequencies'],
                                     Arrange=lambda Hw, Row, C=C: self.ArrangeRow(Hw, Row, C), OnRead=self.OnRead,
-                                    AfterStep=self.TakeSpectrum if self.Spectra else None)
-            Hw.Log(f'Experiment: {Where}')
+                                    AfterStep=self.TakeSpectrum if self.Spectra and not self.EveryRead else None,
+                                    AfterRead=self.TakeSpectrum if self.EveryRead else None)
+            Hw.Log(f'{self.Title}: {Where}')
             Hw.Post('experiment', 'running', f'{Where}: sweeping...')
         if not self.Current.Tick(Hw):
             return False
@@ -875,7 +959,7 @@ class ExperimentJob:
         if self.P['Gas2'] is not None:
             ConF.SetGasFlow(Hw.AlicatSer, self.P['Gas2']['address'], Gas2Flow)
         Mix = f", {C['Gas2Percent']:g} % {self.P['Gas2']['gas']}" if self.P['Gas2'] is not None else ''
-        Hw.Log(f"Experiment: gas {C['Flow']:g} sccm total{Mix}")
+        Hw.Log(f"{self.Title}: gas {C['Flow']:g} sccm total{Mix}")
 
     def SweepNumber(self):
         """The sweep running, as saved: 1, 2, ... or, when appending, on from the last sweep in the file."""
@@ -895,7 +979,8 @@ class ExperimentJob:
                           DeliveredPowerSetpoint_W, Frequency_MHz, Read
             time          Time
             chamber       Pressure_Butterfly_mTorr, ValvePosition_percent, <gas>_Flow_sccm for each gas,
-                          the triple gauge if connected (the last poll, at most one frequency step old)
+                          (the last poll, at most one frequency step old; no triple gauge, as it isn't
+                          read while the PA is in use)
             PA            ForwardPower_W, ReversePower_W, Gamma, THERM3_C, then everything else STAT reports
             spectrometer  Spectrum_File (from the main folder), Spectrum_IntegrationTime_us, Spectrum_MaxCounts,
                           Spectrum_Saturated, and at the end Spectrum_Background_File (TakeSpectrum, TakeBackground)
@@ -940,20 +1025,22 @@ class ExperimentJob:
         self.LastIntegrationTime = Time
         return Time
 
-    def TakeSpectrum(self, Hw, Freq):
-        """SweepJob.AfterStep: an averaged spectrum at this frequency, saved as
-        Spectra/Sweep_003_20sccm_100mTorr_0.2pctN2_30W_2450MHz.csv. Returns the columns for the rows."""
+    def TakeSpectrum(self, Hw, Freq, Read=None):
+        """SweepJob.AfterStep (Read None): an averaged spectrum at this frequency, saved as
+        Spectra/Sweep_003_20sccm_100mTorr_0.2pctN2_30W_2450MHz.csv. In the OES experiment it is AfterRead, one
+        spectrum per read: ..._2450MHz_r2.csv is read 2's. Returns the columns for the rows."""
         if Hw.Spec is None:
             raise RuntimeError('the spectrometer is not connected any more (Rescan devices)')
         P = self.P
         Time = self.FindIntegrationTime(Hw) if P['SearchIntegrationTime'] else self.IntegrationTimes[0]
         (Wavelength, Intensity), _ = Hw.Captured(ConF.TakeAveragedData, Hw.Spec, Time, P['SpectraToAverage'])
-        File = self.SpectraFolder / f"{pathlib.Path(self.SweepFileName(self.Conditions[self.Index])).stem}_{Freq}MHz.csv"
+        Stem = f"{pathlib.Path(self.SweepFileName(self.Conditions[self.Index])).stem}_{Freq}MHz"
+        File = self.SpectraFolder / (Stem + ('' if Read is None else f'_r{Read}') + '.csv')
         pd.DataFrame({'Wavelength_nm': Wavelength, 'Intensity_counts': Intensity}).to_csv(File, index=False)
         self.SpectrumFiles.append((File, Time))
         MaxCounts = float(np.max(Intensity))
         Saturated = MaxCounts >= SATURATION_COUNTS
-        Hw.Post('experiment_spectrum', Freq, Time, MaxCounts, Saturated)
+        Hw.Post('experiment_spectrum', Freq, Read, Time, MaxCounts, Saturated)
         return {'Spectrum_File': FromMainFolder(File), 'Spectrum_IntegrationTime_us': Time,
                 'Spectrum_MaxCounts': MaxCounts, 'Spectrum_Saturated': Saturated}
 
@@ -964,11 +1051,11 @@ class ExperimentJob:
         if not self.SpectrumFiles:
             return
         if Hw.Spec is None or not self.RFOffOK:
-            Hw.Log('Experiment: no spectrometer background (' + ('RF off failed, the plasma may be on' if not self.RFOffOK
+            Hw.Log(f'{self.Title}: no spectrometer background (' + ('RF off failed, the plasma may be on' if not self.RFOffOK
                    else 'the spectrometer is not connected') + '): the spectra are saved without it')
             return
         Times = sorted({Time for _, Time in self.SpectrumFiles})
-        Hw.Log(f"Experiment: spectrometer background (RF off) at {', '.join(str(T) for T in Times)} us")
+        Hw.Log(f"{self.Title}: spectrometer background (RF off) at {', '.join(str(T) for T in Times)} us")
         time.sleep(0.5)   # RF has only just gone off
         Backgrounds = {}
         for Time in Times:
@@ -1007,7 +1094,7 @@ class ExperimentJob:
         Gas2 = 'None' if P['Gas2'] is None else f"{P['Gas2']['gas']} (MFC {P['Gas2']['address']})"
         Spark = (f"{P['SparkFrequency']} MHz, {P['SparkPower']} W forward" if self.LightPlasma
                  else 'None (lit by hand before starting)')
-        Lines = [f"Frequency sweep experiment started {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        Lines = [f"{self.Heading} started {time.strftime('%Y-%m-%d %H:%M:%S')}",
                  f"Notes: {P['Notes']}",
                  f"Gas 1: {P['Gas1']['gas']} (MFC {P['Gas1']['address']}), Gas 2: {Gas2}",
                  f"Flow rates (sccm): {', '.join(f'{V:g}' for V in P['Flows'])}",
@@ -1015,7 +1102,8 @@ class ExperimentJob:
                  f"Gas 2 (% of the total flow): {', '.join(f'{V:g}' for V in P['Gas2Percents'])}",
                  f"Delivered powers (W): {', '.join(f'{V:g}' for V in P['Powers'])}",
                  f"Frequencies (MHz): {', '.join(f'{V:g}' for V in P['Frequencies'])}",
-                 f"STAT reads per frequency: {P['ReadsPerStep']}, wait after each frequency change: "
+                 ('Measurements per frequency (a STAT read and a spectrum each)' if self.EveryRead else
+                  'STAT reads per frequency') + f": {P['ReadsPerStep']}, wait after each frequency change: "
                  f"{P['DwellTime']:g} s, stop above {P['MaxReflectedPower']} W reflected",
                  f"Wait after changing the gas: {P['GasSettleTime']:g} s",
                  f'Lighting the plasma: {Spark}',
@@ -1024,7 +1112,8 @@ class ExperimentJob:
                  'At the end: RF off' + (', gas off and the valve opened' if P['EndSafe'] else
                                          ' (gas and valve left as they are)')]
         if self.Spectra:
-            Lines.append(f"Spectrometer: a spectrum at every frequency in Spectra/, {P['SpectraToAverage']} averaged, "
+            Lines.append(f"Spectrometer: a spectrum at every {'measurement' if self.EveryRead else 'frequency'} in "
+                         f"Spectra/, {P['SpectraToAverage']} averaged, "
                          'integration time ' + (f"searched for {P['TargetCounts']:.0f} counts among "
                          f"{P['IntegrationTimeMin_us']:g}-{P['IntegrationTimeMax_us']:g} us in "
                          f"{P['IntegrationTimeStep_us']:g} us steps" if P['SearchIntegrationTime'] else
@@ -1037,7 +1126,7 @@ class ExperimentJob:
 
     def Summary(self, Why):
         """How it went, for the log and the experiment window. Why: None when every sweep was done."""
-        Parts = ['Experiment finished, RF off' if Why is None else f'Experiment stopped: {Why}']
+        Parts = [f'{self.Title} finished, RF off' if Why is None else f'{self.Title} stopped: {Why}']
         Reads = f"{len(self.Data)} read{'s' if len(self.Data) != 1 else ''}"
         if not self.Data:
             Parts.append('No data saved' + (f' ({self.OutputFile.name} is as it was)' if self.Previous is not None else ''))
@@ -1061,7 +1150,7 @@ class ExperimentJob:
         try:
             self.TakeBackground(Hw)
         except Exception as e:
-            Hw.Log(f'Experiment: spectrometer background failed ({e}): the spectra are saved without it')
+            Hw.Log(f'{self.Title}: spectrometer background failed ({e}): the spectra are saved without it')
         self.SaveData(Hw)
         if self.Folder.exists():
             try:
@@ -1073,9 +1162,30 @@ class ExperimentJob:
             if Hw.AlicatSer is not None:
                 Hw.DoGasOff()
             if Hw.Butterfly is not None:
-                Hw.Log('Experiment: opening the valve (in steps above '
+                Hw.Log(f'{self.Title}: opening the valve (in steps above '
                        f'{ConF.TURBO_SAFE_PRESSURE_MTORR} mTorr)')
                 Hw.StartJob(ValveJob(100))
+
+
+class OESJob(ExperimentJob):
+    """
+    The OES experiment (RunExperiment.py) set up in the OES experiment window, run by the hardware thread.
+    The same steps as ExperimentJob (gas, pressure, lighting the plasma once, then each power), but at every
+    frequency it takes ReadsPerStep measurements (NData in RunExperiment.py), each a STAT read and then an
+    Ocean Optics spectrum (none after a read over MaxReflectedPower): Spectra/Sweep_003_..._2450MHz_r2.csv is
+    the spectrum of read 2 at 2450 MHz. The background is taken at the end, once RF is off, as in ExperimentJob.
+    The rows have the same columns as the frequency sweep experiment's, so the same scripts read them: Sweep is
+    the condition (flow, pressure, gas mix, power) and Read the measurement at that frequency.
+    """
+    Name, Title = 'the OES experiment', 'OES experiment'
+    Heading = 'OES experiment'
+    FOLDER_PREFIX = 'OESExperiment'
+
+    def __init__(self, Plan, StartPressure=None):
+        super().__init__({**Plan, 'Spectrometer': True, 'SpectrumEvery': 'read'}, StartPressure)
+
+
+EXPERIMENT_JOBS = {'experiment': ExperimentJob, 'oes': OESJob}   # Plan['Kind'] -> what runs it
 
 
 # ==========================================
@@ -1101,7 +1211,13 @@ class Hardware(threading.Thread):
         self.Job = None
         self.Curves = None
         self.CurveFile = None       # pathlib.Path of the CSV the curves came from
-        self.Failing = set()
+        # Reads that are failing: read name -> (device key, why, time.time() it started), e.g.
+        # {'MFC B': ('Alicat', 'Error reading flow rate: ...', 1765400000.0)}. While a device has one, its light
+        # in the device list is red (LostDevices); PostedLost is what the window was last told
+        self.Failing = {}
+        self.PostedLost = {}
+        self.SpecCheckTime = SPEC_CHECK_TIME_US   # integration time sent to see that the spectrometer answers
+        self.NextSpecCheck = 0      # monotonic time of the next spectrometer check
         self.Running = True
         # RF power amplifier: the InitializePa module once imported, and what was found
         self.PA = None
@@ -1113,7 +1229,9 @@ class Hardware(threading.Thread):
         self.PALast = None          # last good STAT values
         self.PAMisses = 0           # STAT reads in a row that failed
         self.Tripped = False        # RF was turned off by the reflected-power trip (logged once per trip)
-        self.Capturing = None       # list while prints are being collected instead of logged
+        self.RFOn = False           # RF is on, as far as this window knows (the 'rf' events: Post)
+        self.TriplePaused = False   # the triple gauge isn't being read: the PA is in use (Poll)
+        self.Capturing = None      # list while prints are being collected instead of logged
         # The RF job while one runs: a SweepJob (RF frequency sweep) or an ExperimentJob (frequency sweep
         # experiment). Only one at a time, as both use the PA. SweepStop is the flag the windows set for
         # Stop (read between STAT reads, so a step stops without waiting for its turn in the command queue)
@@ -1122,6 +1240,8 @@ class Hardware(threading.Thread):
 
     # ---------- messages to the window ----------
     def Post(self, Kind, *Data):
+        if Kind == 'rf':   # True: on. False or 'tripped': off. None: not known (taken as off)
+            self.RFOn = Data[0] is True
         self.Events.put((Kind, *Data))
 
     def Log(self, Text):
@@ -1139,11 +1259,11 @@ class Hardware(threading.Thread):
 
     def Captured(self, Function, *Args):
         """Run Function with this thread's prints collected instead of logged: (result, printed lines)."""
-        self.Capturing = []
+        Outer, self.Capturing = self.Capturing, []   # Outer: so it also works inside another Captured
         try:
             Result = Function(*Args)
         finally:
-            Lines, self.Capturing = self.Capturing, None
+            Lines, self.Capturing = self.Capturing, Outer
         return Result, Lines
 
     # ---------- main loop ----------
@@ -1161,7 +1281,7 @@ class Hardware(threading.Thread):
                     self.RunCommand(*Command)
                     continue
                 NextPoll = time.monotonic() + POLL_PERIOD
-                if any(D is not None for D in (self.Butterfly, self.AlicatSer, self.VGC, self.PAText)):
+                if any(D is not None for D in (self.Butterfly, self.AlicatSer, self.VGC, self.Spec, self.PAText)):
                     self.Poll()
                     self.TickJob()
                     self.TickSweep()
@@ -1180,19 +1300,40 @@ class Hardware(threading.Thread):
             self.Log(f'{Name} failed: {e}')
 
     # ---------- readings ----------
-    def TryRead(self, Name, Read):
-        """Value, or NaN if the read fails. Logs once when a device starts / stops failing."""
+    def TryRead(self, Device, Name, Read):
+        """
+        Value, or NaN if the read fails. Logs once when a read starts / stops failing, and while any read of
+        Device (a key of DEVICES) fails, its light in the device list is red (Poll tells the window).
+        What the read prints is kept out of the log, as a failing read prints on every poll: the first
+        failure's line says what it printed.
+        """
+        Outer, self.Capturing = self.Capturing, []
         try:
             Value = Read()
         except Exception as e:
             if Name not in self.Failing:
-                self.Failing.add(Name)
-                self.Log(f'{Name}: read failed ({e})')
+                Why = self.Capturing[-1] if self.Capturing else (str(e) or type(e).__name__)
+                self.Failing[Name] = (Device, Why, time.time())
+                self.Log(f'{Name}: read failed ({Why})')
             return math.nan
-        if Name in self.Failing:
-            self.Failing.discard(Name)
+        finally:
+            self.Capturing = Outer
+        if self.Failing.pop(Name, None) is not None:
             self.Log(f'{Name}: reading again')
         return Value
+
+    def LostDevices(self):
+        """{device key: text} for each connected device that has stopped answering, e.g. {'Alicat':
+        'Not responding since 14:02:11 (MFC B): Error reading flow rate: ...'}. Its light is red."""
+        Lost = {}
+        for Name, (Device, Why, Since) in sorted(self.Failing.items(), key=lambda Item: Item[1][2]):
+            Lost.setdefault(Device, ([], Why, Since))[0].append(Name)   # the first failure says why
+        Text = {}
+        for Device, (Names, Why, Since) in Lost.items():
+            Why = Why if len(Why) <= 140 else Why[:137] + '...'   # the whole of it is in the log
+            Text[Device] = (f"Not responding since {time.strftime('%H:%M:%S', time.localtime(Since))} "
+                            f"({', '.join(Names)}): {Why}")
+        return Text
 
     def ReadFlow(self, Address):
         Flow = ConF.ReadGasFlow(self.AlicatSer, Address)   # float, or the raw reply if it can't be parsed
@@ -1204,13 +1345,34 @@ class Hardware(threading.Thread):
         Start = time.monotonic()
         R = {'Time': time.time()}
         if self.Butterfly is not None:
-            R['Pressure'] = self.TryRead('Butterfly pressure', lambda: ConF.ReadButterflyPressure_mTorr(self.Butterfly))
-            R['Valve'] = self.TryRead('Valve position', lambda: ConF.ToNumber(ConF.ReadValvePosition(self.Butterfly)))
-        if self.VGC is not None:
-            R['Triple'] = self.TryRead('Triple gauge', lambda: ConF.ReadPressureVGC501(self.VGC))
+            R['Pressure'] = self.TryRead('Butterfly', 'Butterfly pressure',
+                                         lambda: ConF.ReadButterflyPressure_mTorr(self.Butterfly))
+            R['Valve'] = self.TryRead('Butterfly', 'Valve position',
+                                      lambda: ConF.ToNumber(ConF.ReadValvePosition(self.Butterfly)))
         if self.AlicatSer is not None:
-            R['Flows'] = {M['address']: self.TryRead(f'MFC {M["address"]}', lambda A=M['address']: self.ReadFlow(A))
+            R['Flows'] = {M['address']: self.TryRead('Alicat', f'MFC {M["address"]}',
+                                                     lambda A=M['address']: self.ReadFlow(A))
                           for M in self.MFCs}
+        RecentPolls.append(time.monotonic() - Start)   # for the time estimates: every sweep step waits for this
+        # The triple gauge isn't read while the PA is in use (RF on, or a sweep or experiment running): with argon
+        # flowing it doesn't answer, and every read waited 2 s for its timeout (every sweep step waited for it),
+        # and its ion gauge isn't wanted with the plasma on. So it isn't in the time above either
+        if self.VGC is not None:
+            Paused = self.RFOn or self.Sweep is not None
+            if Paused != self.TriplePaused:
+                self.TriplePaused = Paused
+                self.Log('Triple gauge: not read while the PA is in use (RF on, or a sweep or experiment running)'
+                         if Paused else 'Triple gauge: read again')
+            if Paused:
+                self.Failing.pop('Triple gauge', None)   # not read, so its light doesn't go red
+                R['TriplePaused'] = True
+            else:
+                R['Triple'] = self.TryRead('VGC', 'Triple gauge', lambda: ConF.ReadPressureVGC501(self.VGC))
+        # The spectrometer isn't read every poll: every SPEC_CHECK_PERIOD s it is sent an integration time, to see
+        # that it still answers. Not while an experiment takes spectra with it (a failure there stops it anyway)
+        if self.Spec is not None and Start >= self.NextSpecCheck and not getattr(self.Sweep, 'Spectra', False):
+            self.NextSpecCheck = Start + SPEC_CHECK_PERIOD
+            self.TryRead('Spectrometer', 'Spectrometer', lambda: self.Spec.integration_time_micros(self.SpecCheckTime))
         # While a sweep steps it reads STAT itself (and posts those readings), so no STAT read here then
         if self.PAText is not None and Start >= self.NextPARead and (self.Sweep is None or self.Sweep.PollStat()):
             self.NextPARead = Start + PA_POLL_PERIOD - 0.1   # 0.1 s slack so it keeps step with the poll
@@ -1218,6 +1380,8 @@ class Hardware(threading.Thread):
         self.Latest = R
         self.History.append((time.monotonic(), R.get('Pressure', math.nan)))
         self.Post('reading', R)
+        if self.LostDevices() != self.PostedLost:   # a device stopped or started answering: its light changes
+            self.PostDevices()
 
     def TickJob(self):
         if self.Job is None:
@@ -1286,6 +1450,12 @@ class Hardware(threading.Thread):
                 Model, Serial = getattr(self.Spec, 'model', 'Ocean Optics'), getattr(self.Spec, 'serial_number', '')
                 self.Ports['Spectrometer'] = f'{Model}   {Serial}'.strip()
                 self.Log(f"Spectrometer: {self.Ports['Spectrometer']}")
+                try:   # an integration time it accepts, for the check that it still answers (Poll)
+                    Low, High = self.Spec.integration_time_micros_limits   # its fixed limits: nothing is sent
+                    self.SpecCheckTime = int(min(max(SPEC_CHECK_TIME_US, Low), High))
+                except Exception:
+                    self.SpecCheckTime = SPEC_CHECK_TIME_US
+                self.NextSpecCheck = time.monotonic() + SPEC_CHECK_PERIOD
             else:
                 self.Log('No Ocean Optics spectrometer found')
         self.CommandedValve = None
@@ -1314,9 +1484,12 @@ class Hardware(threading.Thread):
             except Exception:
                 pass
         self.Butterfly = self.AlicatSer = self.VGC = self.Spec = None
-        self.MFCs, self.Ports, self.Latest, self.Failing = [], {}, {}, set()
+        self.MFCs, self.Ports, self.Latest = [], {}, {}
+        self.Failing = {Name: F for Name, F in self.Failing.items() if F[0] == 'PA'}   # the PA isn't closed here
 
     def PostDevices(self):
+        """Tell the window what is connected, and which of those have stopped answering ('Lost')."""
+        self.PostedLost = self.LostDevices()
         self.Post('devices', {
             'Butterfly': self.Ports.get('Butterfly') if self.Butterfly is not None else None,
             'Alicat': self.Ports.get('Alicat') if self.AlicatSer is not None else None,
@@ -1326,6 +1499,7 @@ class Hardware(threading.Thread):
             'PA': self.PAText,
             'PATried': self.PATried,
             'PAMaxPower': self.PAMaxPower,
+            'Lost': self.PostedLost,
         })
 
     # ---------- RF power amplifier (InitializePa) ----------
@@ -1386,12 +1560,11 @@ class Hardware(threading.Thread):
             if self.PAMisses < PA_MISSES_SHOWN:
                 return self.PALast
             if 'PA' not in self.Failing:
-                self.Failing.add('PA')
+                self.Failing['PA'] = ('PA', str(e) or type(e).__name__, time.time())   # its light goes red
                 self.Log(f'PA: no STAT reading ({e})')
             self.PALast = None
             return None
-        if 'PA' in self.Failing:
-            self.Failing.discard('PA')
+        if self.Failing.pop('PA', None) is not None:
             self.Log('PA: reading again')
         self.PAMisses, self.PALast = 0, Values
         if Values['Reverse W'] > PA_REFLECTED_TRIP:   # only on a fresh reading, never on kept old values
@@ -1438,8 +1611,8 @@ class Hardware(threading.Thread):
             raise RuntimeError(f'{self.Sweep.Name} is using the PA: stop it first')
 
     def NoExperiment(self):
-        if isinstance(self.Sweep, ExperimentJob):
-            raise RuntimeError('the frequency sweep experiment is setting the gas and pressure: stop it first')
+        if isinstance(self.Sweep, ExperimentJob):   # the frequency sweep or the OES experiment
+            raise RuntimeError(f'{self.Sweep.Name} is setting the gas and pressure: stop it first')
 
     def DoPAForward(self, Watts):
         self.NoSweep()
@@ -1488,7 +1661,7 @@ class Hardware(threading.Thread):
                 pass
             self.PAText = self.PALast = None
             self.PAMisses = 0
-            self.Failing.discard('PA')
+            self.Failing.pop('PA', None)
 
     # ---------- RF frequency sweep (SweepJob) ----------
     def DoStartSweep(self, Settings, OutputFile=None):
@@ -1516,8 +1689,9 @@ class Hardware(threading.Thread):
             self.Post('sweep', 'running', 'Sweeping the plasma you lit...')
         self.TickSweep()   # lights the plasma (or sweeps) now, not at the next reading
 
-    # ---------- frequency sweep experiment (ExperimentJob) ----------
+    # ---------- the experiments: frequency sweep (ExperimentJob) and OES (OESJob) ----------
     def DoStartExperiment(self, Plan):
+        Job = EXPERIMENT_JOBS[Plan.get('Kind', 'experiment')]
         try:
             if self.Sweep is not None:
                 raise RuntimeError(f'{self.Sweep.Name} is already running')
@@ -1529,24 +1703,31 @@ class Hardware(threading.Thread):
             for Gas in (Plan['Gas1'], Plan['Gas2']):
                 if Gas is not None and Gas['address'] not in Found:
                     raise RuntimeError(f"no MFC at address {Gas['address']} any more: Rescan devices")
-            if Plan.get('Spectrometer') and self.Spec is None:
-                raise RuntimeError('no spectrometer connected: Rescan devices, or untick the spectrometer on step 2')
+            Spectra = Plan.get('Spectrometer') or Job is OESJob
+            if Spectra and self.Spec is None:
+                raise RuntimeError('no spectrometer connected: plug it in and Rescan devices'
+                                   + ('' if Job is OESJob else ', or untick the spectrometer on step 2'))
+            Lost = self.LostDevices()   # red in the device list: it would fail partway through
+            Needed = ['Butterfly', 'Alicat', 'PA'] + (['Spectrometer'] if Spectra else [])
+            if any(Key in Lost for Key in Needed):
+                raise RuntimeError(', '.join(DEVICE_NAMES[Key] for Key in Needed if Key in Lost) + ' not responding: '
+                                   'check the cable and power, then Rescan devices (Initialize PA again for the PA)')
             if self.PAText is None:   # connects only when no PA is connected yet, never again if one is
-                self.Log('Experiment: no PA connected yet, running Initialize PA first')
+                self.Log(f'{Job.Title}: no PA connected yet, running Initialize PA first')
                 self.DoInitPA()
                 if self.PAText is None:
                     raise RuntimeError('no PA found: check the USB cable and 24 V supply')
             self.SweepStop.clear()
-            Experiment = ExperimentJob(Plan, StartPressure=self.Latest.get('Pressure'))
+            Experiment = Job(Plan, StartPressure=self.Latest.get('Pressure'))
         except Exception as e:
-            self.Post('experiment', 'done', f'Experiment not started: {e}')
+            self.Post('experiment', 'done', f'{Job.Title} not started: {e}')
             raise
         if self.Job is not None:   # the experiment sets the pressure from now on
             self.Job = None
             self.Post('job', False)
             self.Log('Pressure / valve set point cancelled: the experiment sets the pressure')
         self.Sweep = Experiment
-        self.Log(f'Experiment: {len(Experiment.Conditions)} sweeps, {Experiment.Total} reads, '
+        self.Log(f'{Experiment.Title}: {len(Experiment.Conditions)} sweeps, {Experiment.Total} reads, '
                  f'saving in {Experiment.Folder}')
         self.Post('experiment', 'running', 'Setting the gas...')
         self.TickSweep()   # sets the first gas now, not at the next reading
@@ -1745,13 +1926,15 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.Hw = Hardware()
         self.Readings = deque(maxlen=int(PLOT_WINDOW / POLL_PERIOD * 1.5))
         self.Devices = {'Butterfly': None, 'Alicat': None, 'MFCs': [], 'VGC': None, 'Spectrometer': None,
-                        'PA': None, 'PATried': False, 'PAMaxPower': PA_MAX_POWER}
+                        'PA': None, 'PATried': False, 'PAMaxPower': PA_MAX_POWER, 'Lost': {}}
         self.CurvesLoaded = self.JobRunning = self.Scanning = self.Closing = self.HardwareDone = False
         self.PAScanning = False
         self.SweepState = None     # None, or 'starting' / 'waiting' / 'running' while an RF sweep runs
         self.SweepWindow = None    # made the first time 'RF frequency sweep...' is pressed
-        self.ExperimentState = None    # None, or 'starting' / 'waiting' / 'running' while the experiment runs
-        self.ExperimentWindow = None   # made the first time 'Frequency sweep experiment...' is pressed
+        # The experiments (frequency sweep, OES): one runs at a time, as both use the PA, the gas and the pressure
+        self.ExperimentState = None    # None, or 'starting' / 'waiting' / 'running' while an experiment runs
+        self.ExperimentKind = None     # which one: a key of EXPERIMENT_WINDOWS ('experiment' or 'oes')
+        self.Experiments = {}          # kind -> its window, made the first time its button is pressed
         self.Target = None
         self.MFCRows, self.FlowLines, self.FlowFound = {}, {}, None
         self.Pictures = LoadStatusPictures()
@@ -1823,37 +2006,53 @@ class ChamberWindow(QtWidgets.QMainWindow):
         Outer.addWidget(self.LogBox)
 
     def BuildDevices(self):
+        """The device list (DEVICES): a light, the name and what was found for each, in a list that scrolls once
+        there are more devices than fit next to the picture. Rescan and Disconnect stay under it."""
         Group = QtWidgets.QGroupBox('Devices')
-        Grid = QtWidgets.QGridLayout(Group)
+        Box = QtWidgets.QVBoxLayout(Group)
+        Margins = Box.contentsMargins()
+        Box.setContentsMargins(Margins.left(), 4, Margins.right(), Margins.bottom())   # the five fit without scrolling
+        Box.setSpacing(4)
+        List = QtWidgets.QWidget()
+        Rows = QtWidgets.QVBoxLayout(List)
+        Rows.setContentsMargins(0, 0, 6, 0)   # room for the scroll bar
+        Rows.setSpacing(4)
         self.DeviceRows = {}
-        for Row, (Key, Name) in enumerate([('Butterfly', 'Butterfly valve (Nor-Cal APC)'),
-                                           ('Alicat', 'Alicat mass flow controllers'),
-                                           ('VGC', 'Triple gauge (INFICON VGC501)'),
-                                           ('Spectrometer', 'Spectrometer (Ocean Optics)'),
-                                           ('PA', 'RF power amplifier')]):
+        for Key, Name, _ in DEVICES:   # light | name, and under the name what was found
+            Grid = QtWidgets.QGridLayout()
+            Grid.setVerticalSpacing(0)
             Dot = QtWidgets.QLabel()
             Dot.setFixedSize(12, 12)
-            Detail = QtWidgets.QLabel(objectName='Caption')
-            Detail.setWordWrap(True)
-            Grid.addWidget(Dot, 2 * Row, 0)
-            Grid.addWidget(QtWidgets.QLabel(Name), 2 * Row, 1)
-            Grid.addWidget(Detail, 2 * Row + 1, 1)
+            Detail = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
+            Grid.addWidget(Dot, 0, 0)
+            Grid.addWidget(QtWidgets.QLabel(Name), 0, 1)
+            Grid.addWidget(Detail, 1, 1)
+            Grid.setColumnStretch(1, 1)
+            Rows.addLayout(Grid)
             self.DeviceRows[Key] = (Dot, Detail)
+        Rows.addStretch()   # packed at the top when there is room to spare
+        Scroll = QtWidgets.QScrollArea(widgetResizable=True, frameShape=QtWidgets.QFrame.NoFrame)
+        Scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        Scroll.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Ignored)   # as tall as the picture
+        Scroll.setWidget(List)
+        Scroll.viewport().setAutoFillBackground(False)   # setWidget fills them grey: let the group box's white show
+        List.setAutoFillBackground(False)
+        Box.addWidget(Scroll, 1)
         Buttons = QtWidgets.QHBoxLayout()
         self.RescanButton = QtWidgets.QPushButton('Rescan devices', clicked=lambda: self.Send('Connect'))
         self.DisconnectButton = QtWidgets.QPushButton('Disconnect', clicked=lambda: self.Send('Disconnect'))
         Buttons.addWidget(self.RescanButton)
         Buttons.addWidget(self.DisconnectButton)
         Buttons.addStretch()
-        Grid.addLayout(Buttons, 2 * len(self.DeviceRows), 0, 1, 2)
-        Grid.setColumnStretch(1, 1)
+        Box.addLayout(Buttons)
         return Group
 
     def BuildReadings(self):
         Group = QtWidgets.QGroupBox('Live readings')
         Grid = QtWidgets.QGridLayout(Group)
         self.PressureValue = QtWidgets.QLabel('--', objectName='Big')
-        self.TripleValue = QtWidgets.QLabel('--', objectName='Medium')
+        self.TripleValue = QtWidgets.QLabel('--', objectName='Medium', toolTip=(
+            'Not read while the PA is in use (RF on, or a sweep or experiment running): it shows "paused" then'))
         self.ValveValue = QtWidgets.QLabel('--', objectName='Medium')
         self.TotalFlowValue = QtWidgets.QLabel('--', objectName='Medium')
         self.ForwardValue = QtWidgets.QLabel('--', objectName='Medium')
@@ -2019,14 +2218,22 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.SweepButton = QtWidgets.QPushButton('RF frequency sweep...', objectName='Primary', clicked=self.OpenSweep)
         self.SweepButton.setToolTip('Opens the RF frequency sweep window (RFFrequencySweep.py)')
         self.ExperimentButton = QtWidgets.QPushButton('Frequency sweep experiment...', objectName='Primary',
-                                                      clicked=self.OpenExperiment)
+                                                      clicked=lambda: self.OpenExperiment('experiment'))
         self.ExperimentButton.setToolTip('Opens the experiment window: parameters, experiment specifics, confirmation')
+        self.OESButton = QtWidgets.QPushButton('OES experiment...', objectName='Primary',
+                                               clicked=lambda: self.OpenExperiment('oes'))
+        self.OESButton.setToolTip('Opens the OES experiment window (RunExperiment.py): parameters, experiment specifics, '
+                                  'confirmation')
         for Row, (Button, Text) in enumerate([
                 (self.SweepButton, 'Steps the PA frequency and saves forward and reflected power, Gamma and THERM3 '
                                    'at every step (the same sweep as RFFrequencySweep.py), at the gas and pressure '
                                    'set in the main window.'),
                 (self.ExperimentButton, 'Runs that sweep at every flow, pressure (lowest first), gas mix and power '
-                                        'you list, setting the gas and pressure itself (like ExperimentCode.py).')]):
+                                        'you list, setting the gas and pressure itself (like ExperimentCode.py). '
+                                        'Step 2 of its window can add an Ocean Optics spectrum at every frequency.'),
+                (self.OESButton, 'Optical emission spectroscopy, as RunExperiment.py: at every flow, pressure (lowest '
+                                 'first), gas mix, power and frequency you list, it takes Ocean Optics spectra, each with '
+                                 'a STAT read, setting the gas and pressure itself. Needs the spectrometer.')]):
             Caption = QtWidgets.QLabel(Text, objectName='Caption', wordWrap=True)
             Grid.addWidget(Button, Row, 0)
             Grid.addWidget(Caption, Row, 1)
@@ -2041,12 +2248,18 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.SweepWindow.raise_()
         self.SweepWindow.activateWindow()
 
-    def OpenExperiment(self):
-        if self.ExperimentWindow is None:
-            self.ExperimentWindow = ExperimentWindow(self)
-        self.ExperimentWindow.show()
-        self.ExperimentWindow.raise_()
-        self.ExperimentWindow.activateWindow()
+    def OpenExperiment(self, Kind):
+        """Show an experiment's window ('experiment': frequency sweep, 'oes'), made the first time."""
+        Window = self.Experiments.get(Kind)
+        if Window is None:
+            Window = self.Experiments[Kind] = EXPERIMENT_WINDOWS[Kind](self)
+        Window.show()
+        Window.raise_()
+        Window.activateWindow()
+
+    def RunningExperiment(self):
+        """The window of the experiment running (or last run), which hears how it goes, or None."""
+        return self.Experiments.get(self.ExperimentKind)
 
     def BuildPlots(self):
         Group = QtWidgets.QGroupBox(f'Last {PLOT_WINDOW // 60} minutes')
@@ -2132,7 +2345,8 @@ class ChamberWindow(QtWidgets.QMainWindow):
                 if self.Scanning:
                     for Key, (Dot, Detail) in self.DeviceRows.items():
                         if Key != 'PA':   # Rescan leaves the PA alone
-                            Detail.setText('Scanning COM ports...')
+                            Detail.setText('Scanning...')
+                            Detail.setStyleSheet('')
             elif Kind == 'pa_scanning':
                 self.PAScanning = Data[0]
                 if self.PAScanning:
@@ -2157,25 +2371,30 @@ class ChamberWindow(QtWidgets.QMainWindow):
                     self.ShowPAReading(Stat)   # the poll doesn't read STAT while the sweep does
                 if self.SweepWindow is not None:
                     self.SweepWindow.ShowRead(Row, Done, Total)
+            # The experiment events go to the window of the one running (ExperimentKind, set when it is started)
             elif Kind == 'experiment':   # (state, text): 'waiting', 'running' or 'done'
                 State, Text = Data
                 self.ExperimentState = None if State == 'done' else State
-                if self.ExperimentWindow is not None:
-                    self.ExperimentWindow.ShowState(State, Text)
+                Window = self.RunningExperiment()
+                if Window is not None:
+                    Window.ShowState(State, Text)
                     if State == 'waiting':   # it needs an answer: bring the window back if it was closed
-                        self.OpenExperiment()
+                        self.OpenExperiment(self.ExperimentKind)
             elif Kind == 'experiment_at':   # the sweep (row of the table) the experiment is on now
-                if self.ExperimentWindow is not None:
-                    self.ExperimentWindow.ShowAt(Data[0])
+                Window = self.RunningExperiment()
+                if Window is not None:
+                    Window.ShowAt(Data[0])
             elif Kind == 'experiment_read':   # (row saved, STAT values, reads done, reads in all)
                 Row, Stat, Done, Total = Data
                 if self.Devices['PA'] is not None:
                     self.ShowPAReading(Stat)   # the poll doesn't read STAT while a sweep does
-                if self.ExperimentWindow is not None:
-                    self.ExperimentWindow.ShowRead(Row, Done, Total)
-            elif Kind == 'experiment_spectrum':   # (frequency, integration time, highest count, saturated)
-                if self.ExperimentWindow is not None:
-                    self.ExperimentWindow.ShowSpectrum(*Data)
+                Window = self.RunningExperiment()
+                if Window is not None:
+                    Window.ShowRead(Row, Done, Total)
+            elif Kind == 'experiment_spectrum':   # (frequency, read or None, integration time, highest count, saturated)
+                Window = self.RunningExperiment()
+                if Window is not None:
+                    Window.ShowSpectrum(*Data)
             elif Kind == 'target':   # a pressure set point the experiment is going to
                 self.Target = Data[0]
             elif Kind == 'closed':
@@ -2191,22 +2410,33 @@ class ChamberWindow(QtWidgets.QMainWindow):
 
     # ---------- showing things ----------
     def ShowDevices(self):
+        """The device list: green = connected and answering, red = not found or stopped answering (D['Lost'],
+        green again once it answers), grey = PA not initialized yet."""
         D = self.Devices
-        Rows = {
-            'Butterfly': (D['Butterfly'], 'Not found'),
-            'Alicat': (None if D['Alicat'] is None else
-                       f'{D["Alicat"]}   ' + ', '.join(f'{M["address"]}: {M["gas"]}' for M in D['MFCs']), 'Not found'),
-            'VGC': (D['VGC'], 'Not found'),
-            'Spectrometer': (D.get('Spectrometer'), 'Not found (USB cable? seabreeze installed?)'),
-            'PA': (D['PA'], 'Not found: check the USB cable and 24 V supply' if D['PATried']
-                   else 'Not initialized: press Initialize PA'),
-        }
-        for Key, (Text, Missing) in Rows.items():
+        Lost = D.get('Lost', {})
+        for Key, Name, Missing in DEVICES:
+            Text = D.get(Key)
+            if Key == 'Alicat' and Text is not None:
+                Text = f'{Text}   ' + ', '.join(f'{M["address"]}: {M["gas"]}' for M in D['MFCs'])
             Dot, Detail = self.DeviceRows[Key]
-            Color = GREEN if Text else (GREY if Key == 'PA' and not D['PATried'] else RED)
+            if Text and Key in Lost:   # connected, but it has stopped answering
+                Again = 'Initialize PA again' if Key == 'PA' else 'Rescan devices'
+                Color, State = RED, 'Not responding'
+                Detail.setText(f'{Text}\n{Lost[Key]}. Check its cable and power, then {Again}.')
+            elif Text:
+                Color, State = GREEN, 'Connected and answering'
+                Detail.setText(Text)
+            elif Key == 'PA' and not D['PATried']:
+                Color, State = GREY, 'Not initialized'
+                Detail.setText('Not initialized: press Initialize PA')
+            else:
+                Color, State = RED, 'Not found'
+                Detail.setText(Missing)
             Dot.setStyleSheet(f'background: {Color}; border-radius: 6px;')
-            Detail.setText(Text or Missing)
-        self.ShowPicture((D['Butterfly'] is not None, D['Alicat'] is not None, D['PA'] is not None))
+            Dot.setToolTip(State)
+            Detail.setStyleSheet(f'color: {RED};' if Text and Key in Lost else '')
+        OK = {Key: D.get(Key) is not None and Key not in Lost for Key in ('Butterfly', 'Alicat', 'PA')}
+        self.ShowPicture((OK['Butterfly'], OK['Alicat'], OK['PA']))
         self.UpdateFlowRows()
         for Key in ('Forward', 'Delivered'):   # 500 W only if the PA says it is the 500 W model
             self.PARows[Key][0].setMaximum(D['PAMaxPower'])
@@ -2277,7 +2507,7 @@ class ChamberWindow(QtWidgets.QMainWindow):
         def Text(Value, Format):
             return '--' if Value is None or not np.isfinite(Value) else format(Value, Format)
         self.PressureValue.setText(Text(R.get('Pressure'), '.1f'))
-        self.TripleValue.setText(Text(R.get('Triple'), '.3g'))
+        self.TripleValue.setText('paused' if R.get('TriplePaused') else Text(R.get('Triple'), '.3g'))
         self.ValveValue.setText(Text(R.get('Valve'), '.2f'))
         Flows = R.get('Flows', {})
         Good = [F for F in Flows.values() if np.isfinite(F)]
@@ -2325,7 +2555,7 @@ class ChamberWindow(QtWidgets.QMainWindow):
         PA = Idle and not self.PAScanning and D['PA'] is not None and not Busy
         self.RescanButton.setEnabled(Idle and not self.PAScanning and not Experiment)
         self.DisconnectButton.setEnabled(Idle and not self.PAScanning and not Experiment and
-                                         (Butterfly or Alicat or D['VGC'] is not None or D['PA'] is not None))
+                                         any(D.get(Key) is not None for Key, *_ in DEVICES))
         self.InitPAButton.setEnabled(Idle and not self.PAScanning and not Busy)
         InitText = 'Initialize PA again' if D['PA'] is not None else 'Initialize PA'
         if self.InitPAButton.text() != InitText:
@@ -2348,8 +2578,8 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.CurveButton.setEnabled(Idle and not self.JobRunning and not Experiment)
         if self.SweepWindow is not None:
             self.SweepWindow.UpdateButtons()
-        if self.ExperimentWindow is not None:
-            self.ExperimentWindow.UpdateButtons()
+        for Window in self.Experiments.values():
+            Window.UpdateButtons()
 
     # ---------- closing ----------
     def AskHowToClose(self):
@@ -2616,7 +2846,22 @@ class ExperimentWindow(QtWidgets.QDialog):
         progress shows here while it runs.
     The experiment runs in the hardware thread (ExperimentJob). Closing this window doesn't stop it.
     To add another diagnostic later, its settings go on page 2 (BuildSpecifics) in a group of their own.
+    OESWindow is this window for the OES experiment: the class settings below are what it changes.
     """
+    KIND = 'experiment'     # names it to the main window (ExperimentKind) and to the hardware thread (EXPERIMENT_JOBS)
+    TITLE = 'Frequency sweep experiment'
+    FOLDER_PREFIX = ExperimentJob.FOLDER_PREFIX
+    RUN_ORDER = ('Run order, as in ExperimentCode.py: for each flow, each pressure (lowest first), each gas mix and each '
+                 'power, one frequency sweep.')
+    SPECIFIC_TITLE = 'RF frequency sweep at every condition (as RFFrequencySweep.py)'
+    SOURCES = {'ReadsPerStep': 'ReadsPerStep in RFFrequencySweep.py', 'DwellTime': 'DwellTime in RFFrequencySweep.py',
+               'GasSettleTime': 'GasSettleTime in RunExperiment.py', 'SparkFrequency': 'SparkFrequency in RFFrequencySweep.py',
+               'SparkPower': 'SparkPower in RFFrequencySweep.py'}   # tooltips on page 2: where each default comes from
+    SPECTRUM_EVERY = 'frequency'     # with the spectrometer: a spectrum after the reads of every frequency ('read': every read)
+    SPECTROMETER_REQUIRED = False    # True: no tick box, it always takes spectra
+    SPECTROMETER_TITLE = 'Spectrometer (Ocean Optics OES, as in RunExperiment.py)'
+    SPECTRUM_BOX = 'Take a spectrum at every frequency (after its STAT reads)'   # the tick box that turns it on
+    PROGRESS_FORMAT = '%v / %m reads'
     # (key, name, label, unit, setting in RunExperiment.py) of the boxes on page 1
     LIST_FIELDS = [
         ('Flows', 'Flow rates', 'Flow rates (sccm, total of both gases)', 'sccm', 'FlowRates'),
@@ -2649,18 +2894,27 @@ class ExperimentWindow(QtWidgets.QDialog):
     def __init__(self, Main):
         super().__init__(Main, objectName='Central')
         self.Main = Main
-        self.Folder = None          # None: DataFrames/RFSweepExperiment_<date>_<time>, made when it starts
+        self.Folder = None          # None: DataFrames/<FOLDER_PREFIX>_<date>_<time>, made when it starts
         self.GasList = None         # the MFCs the gas boxes were filled from
         self.Values = {}            # page 1 values as read
         self.Problems = []          # what stops page 1 going on
         self.Plan = None            # what page 3 shows and Start runs
-        self.setWindowTitle('Frequency sweep experiment')
-        self.Defaults = ExperimentDefaults()
+        self.setWindowTitle(self.TITLE)
+        self.Defaults = self.LoadDefaults()
         Layout = QtWidgets.QVBoxLayout(self)
         self.Heading = QtWidgets.QLabel(objectName='Medium')
         Layout.addWidget(self.Heading)
         self.Pages = QtWidgets.QStackedWidget()
-        for Page in (self.BuildParameters(), self.BuildSpecifics(), self.BuildConfirm()):
+        Parameters, self.Specifics = self.BuildParameters(), self.BuildSpecifics()
+        # Step 2 sits in a scroll area: there its wrapped captions get every line they need (the layouts alone
+        # squeeze them to two), and on a short screen it scrolls instead of going off the bottom (FitHeight)
+        Scroll = QtWidgets.QScrollArea(widgetResizable=True, frameShape=QtWidgets.QFrame.NoFrame)
+        Scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        Scroll.setWidget(self.Specifics)
+        Scroll.viewport().setAutoFillBackground(False)
+        Scroll.setMinimumWidth(self.Specifics.minimumSizeHint().width()   # so its scroll bar never covers it
+                               + self.style().pixelMetric(QtWidgets.QStyle.PM_ScrollBarExtent))
+        for Page in (Parameters, Scroll, self.BuildConfirm()):
             self.Pages.addWidget(Page)
         Layout.addWidget(self.Pages, 1)
 
@@ -2678,11 +2932,36 @@ class ExperimentWindow(QtWidgets.QDialog):
             if Button is not self.StopButton:
                 Buttons.addWidget(Button)
         Layout.addLayout(Buttons)
-        self.resize(880, 820)   # step 2 is the tallest page
+        self.resize(880, 820)
 
         self.SetFolder(None)
         self.RefreshGases()
         self.GoTo(0)
+        self.FitHeight()   # once every text is in
+
+    def FitHeight(self):
+        """As tall as step 2 (the tallest page) needs at this width, so it doesn't scroll, but no taller than
+        the screen the main window is on (step 2 scrolls there instead)."""
+        self.layout().activate()   # gives the pages their size before the window is first shown
+        Width = self.Pages.width()
+        Needed = self.Specifics.heightForWidth(Width)
+        if Needed < 0:
+            Needed = self.Specifics.sizeHint().height()
+        Screen = QtGui.QGuiApplication.screenAt(self.Main.geometry().center()) or QtGui.QGuiApplication.primaryScreen()
+        Room = Screen.availableGeometry().height() - 40   # keeps the title bar on the screen
+        self.resize(self.width(), max(400, min(self.height() - self.Pages.height() + Needed, Room)))
+
+    def LoadDefaults(self):
+        """Starting values of every box: RunExperiment.py's chamber settings, RFFrequencySweep.py's sweep."""
+        return ExperimentDefaults()
+
+    def Running(self):
+        """Is this window's experiment the one running? (one experiment runs at a time)"""
+        return self.Main.ExperimentState is not None and self.Main.ExperimentKind == self.KIND
+
+    def CountText(self, N, NF, R):
+        """Page 3's first line: N sweeps of NF frequencies with R reads at each."""
+        return f'{N} sweeps x {NF} frequencies x {R} reads = {N * NF * R} measurements'
 
     # ---------- page 1: parameters ----------
     def BuildParameters(self):
@@ -2723,9 +3002,7 @@ class ExperimentWindow(QtWidgets.QDialog):
         Grid.setColumnStretch(2, 3)
         Box.addWidget(Group)
 
-        Box.addWidget(QtWidgets.QLabel('Run order, as in ExperimentCode.py: for each flow, each pressure (lowest first), '
-                                       'each gas mix and each power, one frequency sweep.', objectName='Caption',
-                                       wordWrap=True))
+        Box.addWidget(QtWidgets.QLabel(self.RUN_ORDER, objectName='Caption', wordWrap=True))
         self.CurveInfo = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
         self.ProblemText = QtWidgets.QLabel(wordWrap=True)
         self.ProblemText.setStyleSheet(f'color: {RED};')
@@ -2741,7 +3018,7 @@ class ExperimentWindow(QtWidgets.QDialog):
         M = self.Main
         MFCs = [(D['address'], D['gas']) for D in M.Devices['MFCs']]
         Seen = (MFCs, M.Devices['Butterfly'] is not None, M.Devices['Alicat'] is not None, M.CurvesLoaded,
-                M.Hw.CurveFile, M.Devices['PAMaxPower'])
+                M.Hw.CurveFile, M.Devices['PAMaxPower'], tuple(sorted(M.Devices.get('Lost', {}))))
         if Seen == getattr(self, 'Seen', None):
             return
         self.Seen = Seen
@@ -2816,6 +3093,10 @@ class ExperimentWindow(QtWidgets.QDialog):
         # The devices and gases
         if M.Devices['Butterfly'] is None or M.Devices['Alicat'] is None:
             Problems.append('Connect the butterfly valve and the Alicat MFCs in the main window (Rescan devices).')
+        Lost = [DEVICE_NAMES[Key] for Key in ('Butterfly', 'Alicat', 'PA') if Key in M.Devices.get('Lost', {})]
+        if Lost:
+            Problems.append(f"Not responding (red in the main window's device list): {', '.join(Lost)}. Check the cable "
+                            'and power, then Rescan devices (or Initialize PA again for the PA).')
         if not M.CurvesLoaded or M.Hw.Curves is None:
             Problems.append('No pressure-flow curves: load them in the main window (Load curves...).')
         if Gas1 is None:
@@ -2867,14 +3148,13 @@ class ExperimentWindow(QtWidgets.QDialog):
         Page = QtWidgets.QWidget(objectName='Central')
         Box = QtWidgets.QVBoxLayout(Page)
 
-        Group = QtWidgets.QGroupBox('RF frequency sweep at every condition (as RFFrequencySweep.py)')
+        Group = QtWidgets.QGroupBox(self.SPECIFIC_TITLE)
         Grid = QtWidgets.QGridLayout(Group)
         self.Spins = {}
         for i, (Key, Caption, Low, High, Decimals, Suffix) in enumerate(self.SPECIFIC_FIELDS):
-            Row, Column = divmod(i, 3)
+            Row, Column = divmod(i, 4)   # the four in one row: step 2 then fits a 1080p screen
             Spin = self.Main.Spin(Low, High, Decimals, D[Key], Suffix)
-            Spin.setToolTip('GasSettleTime in RunExperiment.py' if Key == 'GasSettleTime' else
-                            f'{Key} in RFFrequencySweep.py')
+            Spin.setToolTip(self.SOURCES.get(Key, ''))
             Grid.addWidget(QtWidgets.QLabel(Caption, objectName='Caption'), 2 * Row, Column)
             Grid.addWidget(Spin, 2 * Row + 1, Column)
             self.Spins[Key] = Spin
@@ -2888,7 +3168,7 @@ class ExperimentWindow(QtWidgets.QDialog):
         for Column, (Key, Caption, Low, High, Decimals, Suffix) in enumerate(SweepWindow.SPARK_FIELDS):
             Value = SWEEP_FALLBACK[Key] if D[Key] is None else D[Key]   # None: see NoSpark
             Spin = self.Main.Spin(Low, High, Decimals, Value, Suffix)
-            Spin.setToolTip(f'{Key} in RFFrequencySweep.py')
+            Spin.setToolTip(self.SOURCES.get(Key, ''))
             Grid.addWidget(QtWidgets.QLabel(Caption, objectName='Caption'), 0, Column)
             Grid.addWidget(Spin, 1, Column)
             self.Spins[Key] = Spin
@@ -2899,14 +3179,20 @@ class ExperimentWindow(QtWidgets.QDialog):
         Grid.setColumnStretch(2, 1)
         Box.addWidget(Group)
 
-        # Spectrometer: an OES spectrum after the STAT reads of every frequency (ExperimentJob.TakeSpectrum)
-        Group = QtWidgets.QGroupBox('Spectrometer (Ocean Optics OES, as in RunExperiment.py)')
+        # Spectrometer: an OES spectrum after the STAT reads of every frequency, or after every read (SPECTRUM_EVERY;
+        # ExperimentJob.TakeSpectrum)
+        Group = QtWidgets.QGroupBox(self.SPECTROMETER_TITLE)
         Grid = QtWidgets.QGridLayout(Group)
-        self.UseSpectrometer = QtWidgets.QCheckBox('Take a spectrum at every frequency (after its STAT reads)')
-        self.UseSpectrometer.setChecked('Spectrometer' in D['Diagnostics'] and self.Main.Devices.get('Spectrometer') is not None)
-        self.UseSpectrometer.setToolTip("Ticked at the start when Diagnostics in RunExperiment.py has 'Spectrometer' "
-                                        'and the main window found one')
-        self.SearchTime = QtWidgets.QCheckBox('Search the integration time at every frequency, so the highest peak is '
+        self.UseSpectrometer = QtWidgets.QCheckBox(self.SPECTRUM_BOX)
+        if self.SPECTROMETER_REQUIRED:   # ticked for good (ShowSpectrometer keeps it greyed out)
+            self.UseSpectrometer.setChecked(True)
+            self.UseSpectrometer.setToolTip('Always on in this experiment')
+        else:
+            self.UseSpectrometer.setChecked('Spectrometer' in D['Diagnostics']
+                                            and self.Main.Devices.get('Spectrometer') is not None)
+            self.UseSpectrometer.setToolTip("Ticked at the start when Diagnostics in RunExperiment.py has 'Spectrometer' "
+                                            'and the main window found one')
+        self.SearchTime = QtWidgets.QCheckBox('Search the integration time for every spectrum, so the highest peak is '
                                               'near the counts aimed at')
         self.SearchTime.setChecked(bool(D['SearchIntegrationTime']))
         self.SearchTime.setToolTip('SearchIntegrationTime in RunExperiment.py. Off: the integration time above throughout')
@@ -2936,7 +3222,7 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.BrowseButton = QtWidgets.QPushButton('Browse...', clicked=self.BrowseFolder)
         self.BrowseButton.setToolTip('Pick the folder this experiment saves in (the dialog can make a new one)')
         self.DefaultFolderButton = QtWidgets.QPushButton('Default folder', clicked=lambda: self.SetFolder(None))
-        self.DefaultFolderButton.setToolTip('Back to a new DataFrames/RFSweepExperiment_<date>_<time> folder')
+        self.DefaultFolderButton.setToolTip(f'Back to a new DataFrames/{self.FOLDER_PREFIX}_<date>_<time> folder')
         for Button in (self.BrowseButton, self.DefaultFolderButton):
             Button.setAutoDefault(False)
         Grid.addWidget(self.FolderLabel, 0, 0)
@@ -2988,8 +3274,12 @@ class ExperimentWindow(QtWidgets.QDialog):
         """What stops the spectrometer settings being used ('' if nothing)."""
         if not self.UseSpectrometer.isChecked():
             return ''
+        Or = '' if self.SPECTROMETER_REQUIRED else ', or untick it'
         if self.Main.Devices.get('Spectrometer') is None:
-            return 'No spectrometer connected: plug it in and Rescan devices in the main window, or untick it.'
+            return f'No spectrometer connected: plug it in and Rescan devices in the main window{Or}.'
+        if 'Spectrometer' in self.Main.Devices.get('Lost', {}):
+            return (f"The spectrometer isn't answering (red in the main window's device list): check its USB cable, "
+                    f'then Rescan devices{Or}.')
         S = self.SpectrometerSettings()
         if S['SearchIntegrationTime'] and S['IntegrationTimeMin_us'] > S['IntegrationTimeMax_us']:
             return 'Integration time search: "Search from" is above "Search up to".'
@@ -3002,7 +3292,8 @@ class ExperimentWindow(QtWidgets.QDialog):
     def ShowSpectrometer(self):
         """Grey out the spectrometer settings not in use and say what it will do (or what is wrong)."""
         On, Search = self.UseSpectrometer.isChecked(), self.SearchTime.isChecked()
-        self.UseSpectrometer.setEnabled(On or self.Main.Devices.get('Spectrometer') is not None)   # can always untick
+        self.UseSpectrometer.setEnabled(not self.SPECTROMETER_REQUIRED   # can always untick, unless it is required
+                                        and (On or self.Main.Devices.get('Spectrometer') is not None))
         self.SearchTime.setEnabled(On)
         for Key, Spin in self.SpecSpins.items():
             Spin.setEnabled(On and (Search or Key in ('SpectraToAverage', 'IntegrationTime_us')))
@@ -3023,7 +3314,7 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.SpecInfo.setStyleSheet(f'color: {RED};' if Problem else '')
 
     def SetFolder(self, Folder):
-        """Folder: where the experiment saves, or None for a new DataFrames/RFSweepExperiment_<date>_<time>."""
+        """Folder: where the experiment saves, or None for a new DataFrames/<FOLDER_PREFIX>_<date>_<time>."""
         self.Folder = None if Folder is None else pathlib.Path(Folder)
         self.ShowSaveTo()
 
@@ -3036,8 +3327,11 @@ class ExperimentWindow(QtWidgets.QDialog):
         return self.AppendFile.parent if self.Appending() else self.Folder
 
     def FolderText(self):
+        """The folder it saves in, for the labels. It may wrap after any \\ (a zero-width space there), so a long
+        path wraps instead of making step 2 wider than its scroll area."""
         Folder = self.SaveFolder()
-        return str(DefaultDataFolder() / 'RFSweepExperiment_<date>_<time>') if Folder is None else str(Folder)
+        Text = str(DefaultDataFolder() / f'{self.FOLDER_PREFIX}_<date>_<time>') if Folder is None else str(Folder)
+        return Text.replace('\\', '\\​').replace('/', '/​')
 
     def BrowseFolder(self):
         Start = self.Folder or DefaultDataFolder()
@@ -3088,6 +3382,7 @@ class ExperimentWindow(QtWidgets.QDialog):
             Info = '' if self.AppendFile is None else 'Append is off: this run writes its own ExperimentData.csv.'
             self.FolderLabel.setText(f'Saves in {self.FolderText()}')
         self.AppendLabel.setText(Info)
+        self.AppendLabel.setVisible(bool(Info))   # no empty gap under the Append box
         self.AppendLabel.setStyleSheet(f'color: {RED};' if self.AppendProblem else '')
         self.UpdateButtons()
 
@@ -3108,7 +3403,7 @@ class ExperimentWindow(QtWidgets.QDialog):
         Box.addWidget(self.Table, 1)
         self.Info = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
         Box.addWidget(self.Info)
-        self.Progress = QtWidgets.QProgressBar(format='%v / %m reads')
+        self.Progress = QtWidgets.QProgressBar(format=self.PROGRESS_FORMAT)
         self.Progress.setValue(0)
         self.Status = QtWidgets.QLabel('Not started', objectName='Status', wordWrap=True)
         self.Status.setMinimumHeight(2 * self.Status.fontMetrics().lineSpacing() + 8)
@@ -3122,7 +3417,8 @@ class ExperimentWindow(QtWidgets.QDialog):
         """Everything the experiment needs (ExperimentJob), from pages 1 and 2."""
         S = {Key: Spin.value() for Key, Spin in self.Spins.items()}
         Plan = {Key: list(self.Values[Key]) for Key, *_ in self.LIST_FIELDS}
-        Plan.update(Gas1=self.GasOf(self.Gas1), Gas2=self.GasOf(self.Gas2),
+        Plan.update(Kind=self.KIND, SpectrumEvery=self.SPECTRUM_EVERY,   # Kind: which job runs it (EXPERIMENT_JOBS)
+                    Gas1=self.GasOf(self.Gas1), Gas2=self.GasOf(self.Gas2),
                     ReadsPerStep=int(round(S['ReadsPerStep'])), DwellTime=S['DwellTime'],
                     MaxReflectedPower=int(round(S['MaxReflectedPower'])), GasSettleTime=S['GasSettleTime'],
                     SparkFrequency=None if self.NoSpark.isChecked() else int(round(S['SparkFrequency'])),
@@ -3156,11 +3452,11 @@ class ExperimentWindow(QtWidgets.QDialog):
         Gas, Pressure, Sweep = (sum(T[i] for T in Times) for i in range(3))
         Total = Gas + Pressure + Sweep
         Finish = time.strftime('%H:%M', time.localtime(time.time() + Total))
-        if M.ExperimentState is None:
+        if not self.Running():
             self.Progress.setRange(0, N * NF * R)
             self.Progress.setValue(0)
         self.EstimateLabel.setText(
-            f'{N} sweeps x {NF} frequencies x {R} reads = {N * NF * R} measurements\n'
+            f'{self.CountText(N, NF, R)}\n'
             f'Estimated time {Duration(Total)}: sweeps {Duration(Sweep)}, gas changes {Duration(Gas)}, '
             f'pressure set points {Duration(Pressure)} (rough: a pressure can take longer to settle)\n'
             f'Finishes around {Finish} if started now' + (', plus the time to light the plasma'
@@ -3183,8 +3479,11 @@ class ExperimentWindow(QtWidgets.QDialog):
         if M.Devices['PA'] is None:
             Lines.append('No PA is connected yet: it runs Initialize PA first.')
         if P['Spectrometer']:
-            Lines.append(f"Spectrometer: a spectrum after the reads at every frequency ({N * NF} spectra, about "
-                         f"{Duration(N * NF * SpectrumEstimate(P))} of the time above), {P['SpectraToAverage']} averaged, "
+            EveryRead = P['SpectrumEvery'] == 'read'
+            Spectra = N * NF * (R if EveryRead else 1)
+            When = 'right after every STAT read' if EveryRead else 'after the reads at every frequency'
+            Lines.append(f"Spectrometer: a spectrum {When} ({Spectra} spectra, about "
+                         f"{Duration(Spectra * SpectrumEstimate(P))} of the time above), {P['SpectraToAverage']} averaged, "
                          + (f"integration time searched for {P['TargetCounts']:.0f} counts among "
                             f"{P['IntegrationTimeMin_us']}-{P['IntegrationTimeMax_us']} µs" if P['SearchIntegrationTime']
                             else f"integration time {P['IntegrationTime_us']} µs")
@@ -3235,7 +3534,8 @@ class ExperimentWindow(QtWidgets.QDialog):
                 self.Status.setText(f'Not started: {self.AppendProblem}')
                 return
             self.FillConfirm()
-        self.Main.ExperimentState = 'starting'   # until the hardware thread says how it went
+        # This window's experiment is the one running: 'starting' until the hardware thread says how it went
+        self.Main.ExperimentState, self.Main.ExperimentKind = 'starting', self.KIND
         N = len(ExperimentConditions(self.Plan)) * len(self.Plan['Frequencies']) * self.Plan['ReadsPerStep']
         self.Progress.setRange(0, N)
         self.Progress.setValue(0)
@@ -3272,9 +3572,11 @@ class ExperimentWindow(QtWidgets.QDialog):
                               f"gamma {Text(Row['Gamma'], '.3f')}, THERM3 {Text(Row['THERM3_C'], '.0f')} °C, "
                               f"chamber {Text(Row['Pressure_Butterfly_mTorr'], '.1f')} mTorr")
 
-    def ShowSpectrum(self, Freq, Time, MaxCounts, Saturated):
-        """The last spectrum the experiment took (ExperimentJob.TakeSpectrum)."""
-        self.LastSpectrum.setText(f'Last spectrum: {Freq} MHz, highest peak {MaxCounts:.0f} counts at {Time} µs'
+    def ShowSpectrum(self, Freq, Read, Time, MaxCounts, Saturated):
+        """The last spectrum the experiment took (ExperimentJob.TakeSpectrum). Read is None when it takes one
+        per frequency."""
+        Where = f'{Freq} MHz' + ('' if Read is None else f', read {Read}')
+        self.LastSpectrum.setText(f'Last spectrum: {Where}, highest peak {MaxCounts:.0f} counts at {Time} µs'
                                   + ('   SATURATED: lower "Highest peak aimed at" or the integration time' if Saturated else ''))
         self.LastSpectrum.setStyleSheet(f'color: {RED};' if Saturated else '')
 
@@ -3283,7 +3585,7 @@ class ExperimentWindow(QtWidgets.QDialog):
             return
         M = self.Main
         self.RefreshGases()
-        Running = M.ExperimentState is not None
+        Running = self.Running()   # this window's experiment (one runs at a time)
         Free = not Running and not M.Closing
         Page = self.Pages.currentIndex()
         self.BackButton.setVisible(Page > 0)
@@ -3292,9 +3594,11 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.ShowSpectrometer()
         self.NextButton.setEnabled(Free and not (Page == 0 and self.Problems) and not (Page == 1 and self.SpecificProblems()))
         self.StartButton.setVisible(Page == 2)
-        self.StartButton.setEnabled(Free and self.Plan is not None and not self.Problems
+        Other = M.ExperimentState is not None and not Running   # the other experiment is running
+        self.StartButton.setEnabled(Free and not Other and self.Plan is not None and not self.Problems
                                     and M.SweepState is None and not M.PAScanning)
-        self.PlasmaButton.setVisible(M.ExperimentState == 'waiting')
+        self.StartButton.setToolTip('Another experiment is running: one runs at a time' if Other else '')
+        self.PlasmaButton.setVisible(Running and M.ExperimentState == 'waiting')
         self.StopButton.setVisible(Running)
         self.StopButton.setEnabled(not M.Closing)
         for Index in (0, 1):   # nothing changes under a running experiment
@@ -3306,6 +3610,48 @@ class ExperimentWindow(QtWidgets.QDialog):
         Appending = self.Appending()   # the appended file's folder is where it saves
         self.BrowseButton.setEnabled(not Appending)
         self.DefaultFolderButton.setEnabled(self.Folder is not None and not Appending)
+
+
+class OESWindow(ExperimentWindow):
+    """
+    OES experiment, RunExperiment.py in the GUI: the same three steps as the frequency sweep experiment, but
+    at every condition (flow, pressure, gas mix, power) it goes through a list of frequencies and makes NData
+    measurements at each, every one a STAT read and then a spectrum (OESJob), so the spectrometer is needed.
+    Its files have the same columns as the frequency sweep experiment's, so the same scripts read them: Sweep
+    is the condition, Read the measurement.
+    """
+    KIND = 'oes'
+    TITLE = 'OES experiment'
+    FOLDER_PREFIX = OESJob.FOLDER_PREFIX
+    RUN_ORDER = ('Run order, as in RunExperiment.py: for each flow, each pressure (lowest first), each gas mix, each '
+                 'power and each frequency (in the order typed), the measurements.')
+    SPECIFIC_TITLE = 'Measurements at every frequency (as RunExperiment.py)'
+    SOURCES = {'ReadsPerStep': 'NData in RunExperiment.py', 'DwellTime': 'RFSettleTime in RunExperiment.py',
+               'GasSettleTime': 'GasSettleTime in RunExperiment.py', 'SparkFrequency': 'SparkFrequency in RunExperiment.py',
+               'SparkPower': 'SparkPower in RunExperiment.py'}
+    SPECTRUM_EVERY = 'read'
+    SPECTROMETER_REQUIRED = True
+    SPECTROMETER_TITLE = 'Spectrometer (Ocean Optics OES, as in RunExperiment.py)'
+    SPECTRUM_BOX = 'A spectrum right after every STAT read (always, in the OES experiment)'
+    PROGRESS_FORMAT = '%v / %m measurements'
+    LIST_FIELDS = [*ExperimentWindow.LIST_FIELDS[:-1],   # frequencies: the list in RunExperiment.py, not a range
+                   ('Frequencies', 'Frequencies', 'Frequencies (MHz)', 'MHz', 'Frequencies')]
+    SPECIFIC_FIELDS = [('ReadsPerStep', 'Measurements at every frequency', 1, 50, 0, ''),
+                       *ExperimentWindow.SPECIFIC_FIELDS[1:]]
+    FILES_TEXT = ('ExperimentData.csv (one row per measurement: every input, then the time, the STAT read and the '
+                  'chamber readings), Sweeps/Sweep_001_<flow>_<pressure>_<gas mix>_<power>.csv (one per condition, '
+                  'saved after every measurement), Spectra/ (one CSV per measurement, and the background) and Notes.txt')
+
+    def LoadDefaults(self):
+        """Starting values of every box: the User Inputs at the top of RunExperiment.py."""
+        return OESDefaults()
+
+    def CountText(self, N, NF, R):
+        return (f'{N} sweeps (one per condition) x {NF} frequencies x {R} measurements = {N * NF * R} measurements, '
+                'each a STAT read and a spectrum')
+
+
+EXPERIMENT_WINDOWS = {'experiment': ExperimentWindow, 'oes': OESWindow}   # ExperimentKind -> its window
 
 
 def Main():
