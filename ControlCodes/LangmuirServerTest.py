@@ -7,6 +7,12 @@ Impedans software). If the software closes partway, run this to see where: it st
 row and prints, with the time, every request it sends, how long the software took to answer and what it
 said. No request is cut off from this end: it waits as long as each answer takes.
 
+What it has shown so far: the request to start a scan is answered only once the scan has finished
+(about 6.5 s), and the software sometimes drops a start request at once without starting a scan
+(ConnectionResetError 10054) but stays open. So when a start request is dropped, this checks whether a
+scan started anyway and, if not, tries again after RetryWaits[0] s, then RetryWaits[1] s, ... The
+printout says which try worked and how long after the last scan, to see whether retrying is enough.
+
 Before running it:
   - the Impedans software open, the probe connected and File -> Server turned on
   - ChamberControlGUI closed (it asks the server every 10 s, and only this should talk to it)
@@ -32,7 +38,9 @@ import ControlFunctions as ConF
 
 #%% Settings
 URL = ConF.LangmuirURL      # set in ControlFunctions.py
-Scans = 3                   # scans to start, one after another
+Scans = 5                   # scans to start, one after another
+RetryWaits = [1, 2, 4, 8, 15]   # s to wait before each new try when the software drops a start request:
+                                # 1 s before the 2nd try, 2 s before the 3rd, ... (6 tries in all here)
 AskWhileScanning = True     # True: ask every PollPeriod s whether the scan has finished, as the GUI does.
                             # False: ask nothing for ScanSeconds after starting a scan, to see whether the
                             # questions during a scan are what upsets the software
@@ -47,6 +55,15 @@ T0 = time.time()
 
 def Say(Text):
     print(f'[{time.time() - T0:7.2f} s] {Text}', flush=True)
+
+def Short(e):
+    """How a request failed, in a few words."""
+    Text = str(e)
+    if 'refused' in Text or '10061' in Text:
+        return 'connection refused: the Impedans server is not running'
+    if any(Word in Text for Word in ('reset', '10054', 'aborted', 'RemoteDisconnected')):
+        return 'dropped: the software closed the connection without answering'
+    return f'{type(e).__name__}: {Text[:300]}'
 
 def Ask(Method, Path, **Args):
     """Send one request and wait for the answer, saying so every 10 s while there is none.
@@ -70,7 +87,7 @@ def Ask(Method, Path, **Args):
         if Took > MaxAnswerWait:
             raise TimeoutError(f'{Name}: no answer after {MaxAnswerWait} s')
     if 'Error' in Result:
-        Say(f'{Name}: FAILED after {Took:.2f} s: {Result["Error"]}')
+        Say(f'{Name}: FAILED after {Took:.2f} s: {Short(Result["Error"])}')
         raise Result['Error']
     return Result['Reply'], Took
 
@@ -94,17 +111,45 @@ def GetData(Label=''):
     Say(f'GET /data{Label}: answered in {Took:.2f} s: {Text}')
     return Running, Current
 
+def StartScan(Current, LastEnd):
+    """Ask the software to start a scan. Each time it drops the request: if no scan started anyway, wait the
+    next of RetryWaits and try again. Returns (tries it took, whether the start request was answered).
+    Current: the last scan's current, to tell whether a new scan started. LastEnd: when the last scan ended."""
+    Tries = len(RetryWaits) + 1
+    for Try in range(1, Tries + 1):
+        Since = '' if LastEnd is None else f', {time.time() - LastEnd:.1f} s after the last scan ended'
+        Say(f'Start request, try {Try} of {Tries}{Since}')
+        try:
+            Reply, Took = Ask('POST', '/', data={'scan': 'true'})
+            Say(f'POST / (start a scan): answered in {Took:.2f} s: HTTP {Reply.status_code}, '
+                f'reply {Reply.text[:200]!r}')
+            return Try, True
+        except requests.exceptions.ConnectionError:
+            pass   # Ask has said how; a server that has gone fails the GetData below too
+        Running, NewCurrent = GetData(' (did a scan start anyway?)')
+        if Running or NewCurrent != Current:
+            Say('A scan started even though the start request was dropped')
+            return Try, False
+        if Try < Tries:
+            Say(f'No scan started: trying again in {RetryWaits[Try - 1]:g} s')
+            time.sleep(RetryWaits[Try - 1])
+    raise ConnectionError(f'the software dropped all {Tries} start requests')
+
+TriesNeeded = []   # per scan: how many start requests it took
+
 def Run():
     Say(f'Impedans server at {URL}: {Scans} scans, '
         + (f'asking every {PollPeriod:g} s while a scan runs' if AskWhileScanning
-           else f'asking nothing for {ScanSeconds:g} s after starting a scan'))
+           else f'asking nothing for {ScanSeconds:g} s after starting a scan')
+        + f', retrying a dropped start request after {", ".join(f"{w:g}" for w in RetryWaits)} s')
     Reply, Took = Ask('GET', '/info')
-    Say(f'GET /info: answered in {Took:.2f} s: {Reply.text[:200]}')
+    Say(f'GET /info: answered in {Took:.2f} s: {Reply.text.strip()[:200]}')
     _, Current = GetData(' (the last scan)')
+    LastEnd = None
     for n in range(1, Scans + 1):
         Say(f'---------- scan {n} of {Scans} ----------')
-        Reply, Took = Ask('POST', '/', data={'scan': 'true'})
-        Say(f'POST / (start a scan): answered in {Took:.2f} s: HTTP {Reply.status_code}, reply {Reply.text[:200]!r}')
+        Try, Answered = StartScan(Current, LastEnd)
+        TriesNeeded.append(Try)
         Started = time.time()
         if AskWhileScanning:
             SawRunning = False
@@ -116,10 +161,13 @@ def Run():
                     break
                 if time.time() - Started > 300:
                     raise TimeoutError('the scan had not finished after 300 s')
-            Say(f'The scan finished about {time.time() - Started:.1f} s after the start request was answered')
+            LastEnd = time.time()
+            Say(f'The scan has finished ({time.time() - Started:.1f} s after '
+                + ('the start request was answered)' if Answered else 'it was seen to start)'))
         else:
             Say(f'Asking nothing for {ScanSeconds:g} s')
             time.sleep(ScanSeconds)
+            LastEnd = time.time()
         Say(f'Waiting {SettleTime:g} s for the analysis')
         time.sleep(SettleTime)
         _, Current = GetData(' (the finished scan)')
@@ -131,10 +179,12 @@ def Run():
 try:
     Run()
 except Exception as e:
-    Say(f'STOPPED: {type(e).__name__}: {e}')
+    Say(f'STOPPED: {Short(e)}')
     time.sleep(2)
     try:
         requests.get(URL + '/info', timeout=(5, 10))
         Say('The server still answers /info.')
     except Exception:
         Say('The server no longer answers: the Impedans software (or its server) has closed.')
+if TriesNeeded:
+    Say('Start requests each scan needed: ' + ', '.join(f'scan {n}: {t}' for n, t in enumerate(TriesNeeded, 1)))
