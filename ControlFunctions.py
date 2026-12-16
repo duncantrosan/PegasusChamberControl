@@ -1653,6 +1653,10 @@ def ReadPressureVGC501(Ser):
 # Scan settings (voltage range, averaging, time resolution) are set in their software:
 # these functions can only start a scan and read back the results.
 LangmuirURL = "http://152.1.150.56:8000"   # IP and port shown in the Impedans Server dialog
+LangmuirPollPeriod = 1.0   # s between asking the server whether a scan has finished (asking every 0.25 s was too often)
+LangmuirSettleTime = 2.0   # s to wait after a scan stops running before reading it and before starting the next one:
+                           # the Impedans software analyses and plots the scan then, and a new scan started right
+                           # away seemed to make it close. Raise it if it still closes after a scan
 
 def ConnectToLangmuir(URL=LangmuirURL):
     """Check that the Impedans server is reachable. Returns the probe's serial number."""
@@ -1687,12 +1691,23 @@ def _LangmuirFirstCurrent(r):
     except (KeyError, IndexError, TypeError):
         return None
 
-def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None):
+def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None,
+                 PollPeriod=LangmuirPollPeriod, SettleTime=LangmuirSettleTime):
     """Start one scan with the settings selected in the Impedans software, wait for it
     to finish and return (scan, V, I) for the first position and time point.
     scan is the ParseLangmuirData dict (Vp, Ne, EEPF_kTe, ...).
-    OnWait(): called about every 0.25 s while the scan runs. It may raise to stop
+    It asks whether the scan has finished every PollPeriod s. Once it has, it waits
+    SettleTime s for the Impedans software to analyse it before reading the results
+    (and so before any next scan starts).
+    OnWait(): called about every 0.25 s while it waits. It may raise to stop
     waiting (the GUI uses it for Stop, RF off and the reflected-power check)."""
+    def Wait(Seconds):
+        End = time.time() + Seconds
+        while time.time() < End:
+            time.sleep(min(0.25, max(0, End - time.time())))
+            if OnWait is not None:
+                OnWait()
+
     # Remember the current curve, so a new scan can be told apart from the old one
     OldCurrent = _LangmuirFirstCurrent(requests.get(f"{URL}/data", timeout=10).json())
 
@@ -1700,9 +1715,7 @@ def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None):
     Start = time.time()
     SawRunning = False
     while True:                                                   # wait for it to finish
-        time.sleep(0.25)
-        if OnWait is not None:
-            OnWait()
+        Wait(PollPeriod)
         r = requests.get(f"{URL}/data", timeout=10).json()
         Running = str(r.get("scan_running")).strip().lower() == "true"
         SawRunning = SawRunning or Running
@@ -1715,6 +1728,8 @@ def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None):
             raise TimeoutError(f"Langmuir scan did not start within {StartWait} s")
         if Waited > MaxWait:
             raise TimeoutError(f"Langmuir scan still running after {MaxWait} s")
+    Wait(SettleTime)                                              # let it finish analysing the scan
+    r = requests.get(f"{URL}/data", timeout=10).json()           # the scan with its analysis
 
     try:
         scan = ParseLangmuirData(r["data"][0][0])

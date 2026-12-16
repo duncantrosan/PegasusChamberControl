@@ -210,7 +210,8 @@ DIAGNOSTICS_FALLBACK = {**EXPERIMENT_FALLBACK, 'Frequencies': [2450, 2400, 2350]
                 'LangmuirMaxScans': 10}
 LANGMUIR_SCAN_SECONDS = 5     # s one Langmuir scan takes, the starting value of its box (only for the
                               # time estimates: it depends on the scan settings in the Impedans software)
-LANGMUIR_SCAN_OVERHEAD = 1    # s each scan adds on top: starting it and reading the data back
+LANGMUIR_SCAN_OVERHEAD = 1 + ConF.LangmuirSettleTime   # s each scan adds on top: starting it, reading the data
+                                                        # back, and the wait for the Impedans software's analysis
 
 FLOW_COLORS = ['#2f9e44', '#e8590c', '#7048e8', '#1098ad']
 GREEN, RED, GREY = '#2fb344', '#e03131', '#adb5bd'
