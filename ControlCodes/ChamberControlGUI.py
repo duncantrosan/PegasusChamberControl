@@ -41,12 +41,17 @@ What it does
       3 confirmation with the time estimate. It then runs the RF frequency sweep
       at every flow, pressure (lowest first), gas mix and power, setting the gas
       and pressure itself, and saves one CSV per sweep plus one with every read.
-    - 'OES experiment...' is RunExperiment.py in the GUI (its User Inputs are the
-      defaults), set up in the same three steps: at every flow, pressure (lowest
-      first), gas mix, power and frequency it takes NData measurements, each a STAT
-      read and an Ocean Optics spectrum (integration time searched as in
-      RunExperiment.py). The background is taken at the end, once RF is off. The
-      data has the same columns as the frequency sweep experiment's.
+    - 'Added diagnostics...' is RunExperiment.py in the GUI (its User Inputs are
+      the defaults), set up in four steps: 1 the diagnostics to take, ticked from a
+      list of the connected ones (the Ocean Optics spectrometer, the Langmuir
+      probe), then the same three steps, the specifics showing only the settings
+      of the diagnostics ticked. At every flow, pressure (lowest first), gas mix,
+      power and frequency it takes NData measurements, each a STAT read, then a
+      spectrum (integration time searched as in RunExperiment.py; the background
+      at the end, once RF is off) and then a Langmuir measurement (MeasureLangmuir
+      in RunExperiment.py: scans until enough agree, the means in the row, the
+      I-V curves in Langmuir/), as ticked. The data has the same columns as the
+      frequency sweep experiment's.
 
 It only uses functions that are already in ControlFunctions.py and
 InitializePa.py. One background thread owns all the serial ports, so a reading
@@ -65,11 +70,13 @@ Safety (the same rules as ControlFunctions)
       once (the same limit as MaxReflectedPower in RunExperiment.py).
     - RF sweep: RF goes off at the end, on Stop sweep or RF off, on an error,
       when the window closes, and above the sweep's reflected-power limit.
-    - Experiments (frequency sweep and OES): before one starts, every pressure is
+    - Experiments (frequency sweep, added diagnostics): before one starts, every pressure is
       checked on the curves at every flow and gas mix, and it won't start while a
       device it needs is red. The same RF-off rules as the sweep, and 'All gas
       off' also stops it. At the end (or on a stop) it turns the gas off and
-      opens the valve in steps too, unless that box is unticked.
+      opens the valve in steps too, unless that box is unticked. While the
+      Langmuir probe scans, Stop and RF off still act within a second, the
+      reflected power is read every second (same limit) and the gauges keep reading.
 
 Run with F5 in Spyder.
 """
@@ -92,6 +99,7 @@ from collections import deque
 
 import numpy as np
 import pandas as pd
+import requests
 
 try:
     from qtpy import QtCore, QtGui, QtWidgets
@@ -131,11 +139,15 @@ DEVICES = [
     ('Alicat', 'Alicat mass flow controllers', 'Not found'),
     ('VGC', 'Triple gauge (INFICON VGC501)', 'Not found'),
     ('Spectrometer', 'Spectrometer (Ocean Optics)', 'Not found (USB cable? seabreeze installed?)'),
+    ('Langmuir', 'Langmuir probe (Impedans software server)',
+     'No answer: is the Impedans software open with File -> Server turned on, and the address right?'),
     ('PA', 'RF power amplifier', 'Not found: check the USB cable and 24 V supply'),
 ]
 DEVICE_NAMES = {Key: Name for Key, Name, _ in DEVICES}
 SPEC_CHECK_PERIOD = 5        # s between checks that the spectrometer still answers (it isn't read every poll)
 SPEC_CHECK_TIME_US = 10000   # integration time that check sends it (every spectrum sets its own first)
+LANGMUIR_CHECK_PERIOD = 10   # s between checks that the Impedans server still answers (GET /info)
+LANGMUIR_CHECK_TIMEOUT = 3   # s that check waits for an answer (Rescan and Connect wait 5 s)
 
 POLL_PERIOD = 0.5            # s between readings
 PLOT_WINDOW = 300            # s of history in the plots
@@ -188,10 +200,16 @@ SPECTRUM_READS = 4                 # detector reads in each ConF.TakeSpectra (it
 ALICAT_GAS_NAMES = {'Argon': 'Ar', 'Nitrogen': 'N2', 'Oxygen': 'O2'}   # gas -> name the Alicat reports
 MAX_EXPERIMENT_SWEEPS = 2000   # more sweeps than this is almost certainly a typo in a range
 
-# OES experiment (Experimental diagnostics tab): RunExperiment.py in the GUI. The User Inputs at the top of
+# Added diagnostics experiment (Experiments tab): RunExperiment.py in the GUI. The User Inputs at the top of
 # RunExperiment.py are the defaults of its window; these only for settings the script doesn't give
-OES_FALLBACK = {**EXPERIMENT_FALLBACK, 'Frequencies': [2450, 2400, 2350], 'NData': 3, 'RFSettleTime': 0.5,
-                'SparkFrequency': 2286, 'SparkPower': 100, 'MaxReflectedPower': 100}
+DIAGNOSTICS_FALLBACK = {**EXPERIMENT_FALLBACK, 'Frequencies': [2450, 2400, 2350], 'NData': 3, 'RFSettleTime': 0.5,
+                'SparkFrequency': 2286, 'SparkPower': 100, 'MaxReflectedPower': 100,
+                # Langmuir probe (Impedans software's server): the same settings as RunExperiment.py
+                'LangmuirURL': ConF.LangmuirURL, 'LangmuirScansToAgree': 3, 'LangmuirTolerance': 0.15,
+                'LangmuirMaxScans': 10}
+LANGMUIR_SCAN_SECONDS = 5     # s one Langmuir scan takes, the starting value of its box (only for the
+                              # time estimates: it depends on the scan settings in the Impedans software)
+LANGMUIR_SCAN_OVERHEAD = 1    # s each scan adds on top: starting it and reading the data back
 
 FLOW_COLORS = ['#2f9e44', '#e8590c', '#7048e8', '#1098ad']
 GREEN, RED, GREY = '#2fb344', '#e03131', '#adb5bd'
@@ -478,7 +496,7 @@ class SweepJob:
                  AfterRead=None):
         """
         OutputFile: the CSV picked with Browse..., or None for the timestamped name in DataFrames.
-        The experiments (ExperimentJob, OESJob) run one of these at every condition, and also give
+        The experiments (ExperimentJob, DiagnosticsJob) run one of these at every condition, and also give
         Frequencies: a list, used instead of Start/Stop/StepFrequency
         Arrange(Hw, Row): the row to save instead of Row (the condition's inputs first, then the time,
                           the chamber readings and the PA's)
@@ -486,7 +504,7 @@ class SweepJob:
         AfterStep(Hw, Freq): called after the STAT reads of each frequency (so the reflected-power check
                           comes first), e.g. to take a spectrum. The {column: value} it returns is added
                           to every row of that frequency.
-        AfterRead(Hw, Freq, Read): called after each STAT read instead (the OES experiment's spectrum), not
+        AfterRead(Hw, Freq, Read): called after each STAT read instead (the added diagnostics experiment's), not
                           when that read is over MaxReflectedPower or Stop was pressed during it. The
                           {column: value} it returns is added to that read's row before it is saved.
         """
@@ -583,7 +601,7 @@ class SweepJob:
             if self.Arrange:   # the experiment: its inputs first, then the time and the measurements
                 Row = self.Arrange(Hw, Row)
             Tripped = Stat.get('Reverse W', 0) > S['MaxReflectedPower']
-            # OES experiment: a spectrum with every read, unless this read tripped (the plasma has probably gone
+            # Added diagnostics: its diagnostics with every read, unless this read tripped (the plasma has probably gone
             # out) or Stop was pressed during it (then the read is saved without one and the sweep stops)
             if self.AfterRead and not Tripped and not Hw.SweepStop.is_set():
                 Row.update(self.AfterRead(Hw, Freq, Read))
@@ -627,6 +645,8 @@ def ScriptDefaults(Script, Fallback):
             Good = isinstance(Value, str) or (Name == 'Gas2' and Value is None)
         elif Name in ('SparkFrequency', 'SparkPower'):
             Good = Value is None or isinstance(Value, (int, float))
+        elif isinstance(Defaults[Name], str):   # e.g. LangmuirURL
+            Good = isinstance(Value, str)
         else:
             Good = isinstance(Value, (int, float))
         if Good:
@@ -643,12 +663,17 @@ def ExperimentDefaults():
     return Defaults
 
 
-def OESDefaults():
-    """Starting values of the OES experiment window: the User Inputs at the top of RunExperiment.py (FlowRates,
+def AndList(Items):
+    """'a, b and c'"""
+    return Items[0] if len(Items) == 1 else ', '.join(Items[:-1]) + ' and ' + Items[-1]
+
+
+def DiagnosticsDefaults():
+    """Starting values of the added diagnostics window: the User Inputs at the top of RunExperiment.py (FlowRates,
     Pressures, Gas1, Gas2, Gas2Percents, Powers, Frequencies, NData, the spectrometer, SparkFrequency,
     SparkPower, MaxReflectedPower, GasSettleTime, RFSettleTime). NData and RFSettleTime come back as
     ReadsPerStep and DwellTime, the names the experiment uses for them."""
-    Defaults = ScriptDefaults(EXPERIMENT_SCRIPT, OES_FALLBACK)
+    Defaults = ScriptDefaults(EXPERIMENT_SCRIPT, DIAGNOSTICS_FALLBACK)
     Defaults['ReadsPerStep'], Defaults['DwellTime'] = Defaults.pop('NData'), Defaults.pop('RFSettleTime')
     return Defaults
 
@@ -751,6 +776,12 @@ def SpectrumEstimate(Plan):
     return Spectra * SPECTRUM_READS * (Plan['IntegrationTime_us'] / 1e6 + 0.01) + 0.05
 
 
+def LangmuirEstimate(Plan):
+    """Rough s for one Langmuir measurement at best: LangmuirScansToAgree scans of LangmuirScanSeconds each.
+    Every scan that has to be retaken adds one more (up to LangmuirMaxScans)."""
+    return Plan['LangmuirScansToAgree'] * (Plan['LangmuirScanSeconds'] + LANGMUIR_SCAN_OVERHEAD)
+
+
 def FromMainFolder(File):
     """A file's path from the main folder, e.g. 'DataFrames/RFSweepExperiment_.../Spectra/...csv'
     (the whole path if it is somewhere else)."""
@@ -761,11 +792,14 @@ def FromMainFolder(File):
 def ExperimentTimes(Plan, Conditions, StartPressure=None):
     """Rough s for each sweep: [(gas change, pressure set point, sweep), ...], not counting lighting the plasma.
     StartPressure: the chamber now (mTorr), for the first pressure set point. The sweep includes the
-    spectra with the spectrometer: one per frequency, or one per read in the OES experiment."""
+    spectra with the spectrometer: one per frequency, or one per read in the added diagnostics experiment, and the
+    Langmuir measurements (one per read, at best: see LangmuirEstimate)."""
     Sweep = 0.1 + SweepEstimate(len(Plan['Frequencies']), Plan['ReadsPerStep'], Plan['DwellTime'])   # + pow del
     if Plan.get('Spectrometer'):
         PerFrequency = Plan['ReadsPerStep'] if Plan.get('SpectrumEvery') == 'read' else 1
         Sweep += len(Plan['Frequencies']) * PerFrequency * SpectrumEstimate(Plan)
+    if Plan.get('Langmuir'):   # one Langmuir measurement after every read
+        Sweep += len(Plan['Frequencies']) * Plan['ReadsPerStep'] * LangmuirEstimate(Plan)
     Pressure, Times = StartPressure, []
     for C in Conditions:
         Gas = Plan['GasSettleTime'] + 0.5 if C['NewGas'] else 0
@@ -825,7 +859,9 @@ class ExperimentJob:
     off (so it also works when you lit the plasma yourself), and subtracted into each spectrum file.
     RF goes off at the end and on every stop, as for the sweep. With EndSafe the gas goes off
     and the valve opens (in steps above 200 mTorr) too, as ShutDown in RunExperiment.py.
-    OESJob is this with a spectrum at every read instead (Plan['SpectrumEvery'] = 'read').
+    DiagnosticsJob is this with the diagnostics after every read instead (Plan['SpectrumEvery'] = 'read'): a
+    spectrum and / or, with Langmuir, a Langmuir measurement (MeasureLangmuir: the means go in the row, the
+    I-V curves in Langmuir/).
     """
     Name, Title, Window = 'the frequency sweep experiment', 'Experiment', 'experiment'   # for messages
     Heading = 'Frequency sweep experiment'   # first line of its section in Notes.txt
@@ -848,7 +884,7 @@ class ExperimentJob:
         self.FirstSweep = LastSweep + 1     # the number this run's first sweep gets
         self.SweepFolder = self.Folder / 'Sweeps'
         self.Data = []                      # every read of every sweep of this run
-        # Spectrometer: a spectrum after the reads of every frequency, or after every read (the OES experiment)
+        # Spectrometer: a spectrum after the reads of every frequency, or after every read (the added diagnostics experiment)
         self.Spectra = bool(self.P.get('Spectrometer'))
         self.EveryRead = self.Spectra and self.P.get('SpectrumEvery') == 'read'
         self.SpectraFolder = self.Folder / 'Spectra'
@@ -857,7 +893,12 @@ class ExperimentJob:
             self.IntegrationTimes = SpectrumIntegrationTimes(self.P)
             self.LastIntegrationTime = int(self.P['IntegrationTime_us'])   # where the search starts
         self.SpectrumFiles = []             # (file, integration time) of every spectrum, for the background
-        self.RFOffOK = True                 # Hardware.EndSweep: False if RF off failed (no background then)
+        # Langmuir probe: a measurement after every read (MeasureLangmuir), its I-V curves in Langmuir/
+        self.Langmuir = bool(self.P.get('Langmuir'))
+        self.LangmuirFolder = self.Folder / 'Langmuir'
+        self.LangmuirCount = 0              # Langmuir measurements saved
+        self.NextLangmuirCheck = 0          # monotonic time of the next STAT read and gauge poll while it scans
+        self.RFOffOK = True                # Hardware.EndSweep: False if RF off failed (no background then)
         self.LightPlasma = self.P['SparkFrequency'] is not None and self.P['SparkPower'] is not None
         self.Lit = not self.LightPlasma     # None: you lit it before starting
         self.Index = 0                      # the sweep running, in self.Conditions
@@ -885,6 +926,8 @@ class ExperimentJob:
             self.SweepFolder.mkdir(parents=True, exist_ok=True)   # DataFrames isn't in git, so a fresh copy won't have it
             if self.Spectra:
                 self.SpectraFolder.mkdir(exist_ok=True)
+            if self.Langmuir:
+                self.LangmuirFolder.mkdir(exist_ok=True)
             self.WriteNotes(Hw)
             self.State = 'next'
 
@@ -938,7 +981,7 @@ class ExperimentJob:
             self.Current = SweepJob(Settings, self.SweepFolder / self.SweepFileName(C), Frequencies=P['Frequencies'],
                                     Arrange=lambda Hw, Row, C=C: self.ArrangeRow(Hw, Row, C), OnRead=self.OnRead,
                                     AfterStep=self.TakeSpectrum if self.Spectra and not self.EveryRead else None,
-                                    AfterRead=self.TakeSpectrum if self.EveryRead else None)
+                                    AfterRead=self.MeasureAfterRead if self.EveryRead or self.Langmuir else None)
             Hw.Log(f'{self.Title}: {Where}')
             Hw.Post('experiment', 'running', f'{Where}: sweeping...')
         if not self.Current.Tick(Hw):
@@ -984,6 +1027,8 @@ class ExperimentJob:
             PA            ForwardPower_W, ReversePower_W, Gamma, THERM3_C, then everything else STAT reports
             spectrometer  Spectrum_File (from the main folder), Spectrum_IntegrationTime_us, Spectrum_MaxCounts,
                           Spectrum_Saturated, and at the end Spectrum_Background_File (TakeSpectrum, TakeBackground)
+            Langmuir      Langmuir_File (from the main folder), Langmuir_Agreed, Langmuir_Vp_V, Langmuir_Vf_V,
+                          Langmuir_Ne, Langmuir_Te_eV (MeasureLangmuir)
         Row is the row the sweep made (RFFrequencySweep.py's columns).
         """
         L = Hw.Latest
@@ -1027,7 +1072,7 @@ class ExperimentJob:
 
     def TakeSpectrum(self, Hw, Freq, Read=None):
         """SweepJob.AfterStep (Read None): an averaged spectrum at this frequency, saved as
-        Spectra/Sweep_003_20sccm_100mTorr_0.2pctN2_30W_2450MHz.csv. In the OES experiment it is AfterRead, one
+        Spectra/Sweep_003_20sccm_100mTorr_0.2pctN2_30W_2450MHz.csv. In the added diagnostics experiment it is AfterRead, one
         spectrum per read: ..._2450MHz_r2.csv is read 2's. Returns the columns for the rows."""
         if Hw.Spec is None:
             raise RuntimeError('the spectrometer is not connected any more (Rescan devices)')
@@ -1043,6 +1088,74 @@ class ExperimentJob:
         Hw.Post('experiment_spectrum', Freq, Read, Time, MaxCounts, Saturated)
         return {'Spectrum_File': FromMainFolder(File), 'Spectrum_IntegrationTime_us': Time,
                 'Spectrum_MaxCounts': MaxCounts, 'Spectrum_Saturated': Saturated}
+
+    def MeasureAfterRead(self, Hw, Freq, Read):
+        """SweepJob.AfterRead: the read's spectrum, then its Langmuir measurement (each if ticked)."""
+        Extra = self.TakeSpectrum(Hw, Freq, Read) if self.EveryRead else {}
+        if self.Langmuir:
+            Extra.update(self.MeasureLangmuir(Hw, Freq, Read))
+        return Extra
+
+    # ---------- Langmuir probe ----------
+    def MeasureLangmuir(self, Hw, Freq, Read):
+        """
+        A Langmuir measurement after the read's spectrum, as MeasureLangmuir in RunExperiment.py: scans until
+        LangmuirScansToAgree scans agree (ConF.ScanAndCheckLangmuirData). The row gets their mean Vp, Vf, Ne and
+        Te, and the path of Langmuir/Sweep_003_..._2450MHz_r2.csv with the I-V curves (ConF.LangmuirSummary: the
+        mean and each scan, or every scan with the values NaN when none agree). If the Impedans server stops
+        answering the row gets NaN and no file, and the experiment goes on. While it scans, LangmuirWait keeps
+        Stop, RF off, the reflected-power check and the gauge readings going.
+        """
+        P = self.P
+        Hw.Post('experiment_langmuir', f'Langmuir: scanning at {Freq} MHz, read {Read}...', False)
+        self.NextLangmuirCheck = time.monotonic() + PA_POLL_PERIOD
+        try:
+            (Scans, Means), _ = Hw.Captured(lambda: ConF.ScanAndCheckLangmuirData(
+                P['LangmuirURL'], MaxScans=P['LangmuirMaxScans'], NumAgree=P['LangmuirScansToAgree'],
+                Tolerance=P['LangmuirTolerance'], OnWait=lambda: self.LangmuirWait(Hw)))
+        except (SweepStopped, SweepTripped):
+            raise
+        except Exception as e:
+            Text = f'Langmuir failed at {Freq} MHz, read {Read} ({e}): saved as NaN, going on'
+            Hw.Log(f'{self.Title}: {Text}')
+            Hw.Post('experiment_langmuir', Text, True)
+            Values, _ = ConF.LangmuirSummary(None, None)
+            return {'Langmuir_File': '', **Values}
+        Values, Curves = ConF.LangmuirSummary(Scans, Means)   # the same columns as RunExperiment.py
+        Stem = f"{pathlib.Path(self.SweepFileName(self.Conditions[self.Index])).stem}_{Freq}MHz_r{Read}"
+        File = self.LangmuirFolder / (Stem + '.csv')
+        Curves.to_csv(File, index=False)
+        self.LangmuirCount += 1
+        if Means is not None:
+            Text = (f"Last Langmuir: {Freq} MHz, read {Read}: {len(Scans)} scans agree, "
+                    f"Vp {Values['Langmuir_Vp_V']:.2f} V, Vf {Values['Langmuir_Vf_V']:.2f} V, "
+                    f"Ne {Values['Langmuir_Ne']:.3g}, Te {Values['Langmuir_Te_eV']:.2f} eV")
+        else:
+            Text = (f"Last Langmuir: {Freq} MHz, read {Read}: no {P['LangmuirScansToAgree']} of {len(Scans)} scans "
+                    f"agreed within {P['LangmuirTolerance'] * 100:g} %. Values NaN, the curves are saved")
+            Hw.Log(f'{self.Title}: {Text}')
+        Hw.Post('experiment_langmuir', Text, Means is None)
+        return {'Langmuir_File': FromMainFolder(File), **Values}
+
+    def LangmuirWait(self, Hw):
+        """
+        ScanLangmuir's OnWait, about every 0.25 s while the Langmuir probe scans. The hardware thread is busy with
+        the scans, so nothing else would run: Stop or RF off stop the experiment at once (SweepStop), and every
+        PA_POLL_PERIOD s a STAT read checks the reflected power against MaxReflectedPower, as every read of the
+        sweep does, and the gauges are read so the main window's readings, plots and the rows stay current.
+        """
+        if Hw.SweepStop.is_set():
+            raise SweepStopped()
+        if time.monotonic() < self.NextLangmuirCheck:
+            return
+        Stat = self.Current.ReadStat(Hw)
+        if Stat:
+            Hw.Post('pa_stat', Stat)
+        if Stat.get('Reverse W', 0) > self.P['MaxReflectedPower']:
+            raise SweepTripped(f"reflected power {Stat['Reverse W']} W is above {self.P['MaxReflectedPower']} W "
+                               '(during a Langmuir scan)')
+        Hw.Poll()   # the gauges; no STAT read there while the sweep runs (PollStat)
+        self.NextLangmuirCheck = time.monotonic() + PA_POLL_PERIOD
 
     def TakeBackground(self, Hw):
         """At the end, RF off: the background (plasma off) at every integration time the spectra used, saved as
@@ -1094,6 +1207,10 @@ class ExperimentJob:
         Gas2 = 'None' if P['Gas2'] is None else f"{P['Gas2']['gas']} (MFC {P['Gas2']['address']})"
         Spark = (f"{P['SparkFrequency']} MHz, {P['SparkPower']} W forward" if self.LightPlasma
                  else 'None (lit by hand before starting)')
+        # What each measurement is: a STAT read, plus the diagnostics taken with every read
+        WithRead = (['a spectrum'] if self.EveryRead else []) + (['a Langmuir measurement'] if self.Langmuir else [])
+        Measurement = (f"Measurements per frequency (each {AndList(['a STAT read', *WithRead])})" if WithRead
+                       else 'STAT reads per frequency')
         Lines = [f"{self.Heading} started {time.strftime('%Y-%m-%d %H:%M:%S')}",
                  f"Notes: {P['Notes']}",
                  f"Gas 1: {P['Gas1']['gas']} (MFC {P['Gas1']['address']}), Gas 2: {Gas2}",
@@ -1102,8 +1219,7 @@ class ExperimentJob:
                  f"Gas 2 (% of the total flow): {', '.join(f'{V:g}' for V in P['Gas2Percents'])}",
                  f"Delivered powers (W): {', '.join(f'{V:g}' for V in P['Powers'])}",
                  f"Frequencies (MHz): {', '.join(f'{V:g}' for V in P['Frequencies'])}",
-                 ('Measurements per frequency (a STAT read and a spectrum each)' if self.EveryRead else
-                  'STAT reads per frequency') + f": {P['ReadsPerStep']}, wait after each frequency change: "
+                 Measurement + f": {P['ReadsPerStep']}, wait after each frequency change: "
                  f"{P['DwellTime']:g} s, stop above {P['MaxReflectedPower']} W reflected",
                  f"Wait after changing the gas: {P['GasSettleTime']:g} s",
                  f'Lighting the plasma: {Spark}',
@@ -1118,6 +1234,10 @@ class ExperimentJob:
                          f"{P['IntegrationTimeMin_us']:g}-{P['IntegrationTimeMax_us']:g} us in "
                          f"{P['IntegrationTimeStep_us']:g} us steps" if P['SearchIntegrationTime'] else
                          f"{P['IntegrationTime_us']:g} us") + f'. Background at the end (RF off): Background_{self.RunStamp}.csv')
+        if self.Langmuir:
+            Lines.append(f"Langmuir probe: {P['LangmuirURL']}, scan settings as selected in the Impedans software. After "
+                         f"every spectrum, the mean of {P['LangmuirScansToAgree']} scans agreeing within "
+                         f"{P['LangmuirTolerance'] * 100:g} % (at most {P['LangmuirMaxScans']} scans). I-V curves in Langmuir/")
         if self.Previous is not None:
             Lines.append(f'Appended to {self.OutputFile.name} after its {len(self.Previous)} earlier reads: this run is '
                          f'Sweep {self.FirstSweep}-{self.FirstSweep + len(self.Conditions) - 1}')
@@ -1137,6 +1257,8 @@ class ExperimentJob:
             Parts.append(f'{Reads} ({self.Index} of {len(self.Conditions)} sweeps complete) saved in {self.Folder}')
         if self.SpectrumFiles:
             Parts.append(f'{len(self.SpectrumFiles)} spectra in {self.SpectraFolder.name}/')
+        if self.LangmuirCount:
+            Parts.append(f'{self.LangmuirCount} Langmuir measurements in {self.LangmuirFolder.name}/')
         if self.SweepStart is not None:   # compare with the estimate to tune it
             Parts.append(f'Took {Duration(time.perf_counter() - self.SweepStart)} '
                          f'(estimate was {Duration(self.Estimate)})')
@@ -1167,25 +1289,46 @@ class ExperimentJob:
                 Hw.StartJob(ValveJob(100))
 
 
-class OESJob(ExperimentJob):
+class DiagnosticsJob(ExperimentJob):
     """
-    The OES experiment (RunExperiment.py) set up in the OES experiment window, run by the hardware thread.
-    The same steps as ExperimentJob (gas, pressure, lighting the plasma once, then each power), but at every
-    frequency it takes ReadsPerStep measurements (NData in RunExperiment.py), each a STAT read and then an
-    Ocean Optics spectrum (none after a read over MaxReflectedPower): Spectra/Sweep_003_..._2450MHz_r2.csv is
-    the spectrum of read 2 at 2450 MHz. The background is taken at the end, once RF is off, as in ExperimentJob.
-    The rows have the same columns as the frequency sweep experiment's, so the same scripts read them: Sweep is
-    the condition (flow, pressure, gas mix, power) and Read the measurement at that frequency.
+    The added diagnostics experiment (RunExperiment.py) set up in the 'Added diagnostics' window, run by the
+    hardware thread. The same steps as ExperimentJob (gas, pressure, lighting the plasma once, then each power),
+    but at every frequency it takes ReadsPerStep measurements (NData in RunExperiment.py), each a STAT read and
+    then the diagnostics ticked on step 1 of its window (none after a read over MaxReflectedPower):
+      Spectrometer  an Ocean Optics spectrum: Spectra/Sweep_003_..._2450MHz_r2.csv is read 2's at 2450 MHz.
+                    The background is taken at the end, once RF is off, as in ExperimentJob.
+      Langmuir      a Langmuir measurement (ExperimentJob.MeasureLangmuir), after the spectrum if there is one.
+    With none ticked it is just the STAT reads. The rows have the same columns as the frequency sweep
+    experiment's, so the same scripts read them: Sweep is the condition (flow, pressure, gas mix, power) and Read
+    the measurement at that frequency.
     """
-    Name, Title = 'the OES experiment', 'OES experiment'
-    Heading = 'OES experiment'
-    FOLDER_PREFIX = 'OESExperiment'
+    Name, Title = 'the added diagnostics experiment', 'Added diagnostics'
+    Heading = 'Added diagnostics experiment (RunExperiment.py in the GUI)'
+    FOLDER_PREFIX = 'DiagnosticsExperiment'
 
     def __init__(self, Plan, StartPressure=None):
-        super().__init__({**Plan, 'Spectrometer': True, 'SpectrumEvery': 'read'}, StartPressure)
+        super().__init__({**Plan, 'SpectrumEvery': 'read'}, StartPressure)
 
 
-EXPERIMENT_JOBS = {'experiment': ExperimentJob, 'oes': OESJob}   # Plan['Kind'] -> what runs it
+EXPERIMENT_JOBS = {'experiment': ExperimentJob, 'diagnostics': DiagnosticsJob}   # Plan['Kind'] -> what runs it
+
+
+def AskLangmuir(URL):
+    """Start asking the Impedans software's server at URL whether it answers (GET /info), in a thread of its own,
+    for Hardware.Poll. Returns (thread, result): once the thread is done, result['Answer'] is True, or the
+    exception saying why not. Prints nothing (it isn't the hardware thread's print)."""
+    Result = {}
+
+    def Ask():
+        try:
+            Reply = requests.get(f'{URL}/info', timeout=LANGMUIR_CHECK_TIMEOUT)
+            Reply.raise_for_status()
+            Result['Answer'] = True
+        except Exception as e:
+            Result['Answer'] = ConnectionError(f'no answer from the Langmuir server at {URL} ({type(e).__name__})')
+    Thread = threading.Thread(target=Ask, name='LangmuirCheck', daemon=True)
+    Thread.start()
+    return Thread, Result
 
 
 # ==========================================
@@ -1218,6 +1361,12 @@ class Hardware(threading.Thread):
         self.PostedLost = {}
         self.SpecCheckTime = SPEC_CHECK_TIME_US   # integration time sent to see that the spectrometer answers
         self.NextSpecCheck = 0      # monotonic time of the next spectrometer check
+        # Langmuir probe: the Impedans software's server (a network address, not a port). Rescan asks it at
+        # LangmuirURL (LangmuirURL in RunExperiment.py to start with; Connect in the added diagnostics window changes it)
+        self.LangmuirURL = ScriptDefaults(EXPERIMENT_SCRIPT, {'LangmuirURL': ConF.LangmuirURL})['LangmuirURL']
+        self.LangmuirOK = False     # it answered at the last Rescan / Connect
+        self.NextLangmuirCheck = 0  # monotonic time of the next check that it still answers
+        self.LangmuirCheck = None   # (thread, result) of the check under way (AskLangmuir)
         self.Running = True
         # RF power amplifier: the InitializePa module once imported, and what was found
         self.PA = None
@@ -1281,7 +1430,8 @@ class Hardware(threading.Thread):
                     self.RunCommand(*Command)
                     continue
                 NextPoll = time.monotonic() + POLL_PERIOD
-                if any(D is not None for D in (self.Butterfly, self.AlicatSer, self.VGC, self.Spec, self.PAText)):
+                if self.LangmuirOK or any(D is not None for D in (self.Butterfly, self.AlicatSer, self.VGC, self.Spec,
+                                                                  self.PAText)):
                     self.Poll()
                     self.TickJob()
                     self.TickSweep()
@@ -1373,6 +1523,20 @@ class Hardware(threading.Thread):
         if self.Spec is not None and Start >= self.NextSpecCheck and not getattr(self.Sweep, 'Spectra', False):
             self.NextSpecCheck = Start + SPEC_CHECK_PERIOD
             self.TryRead('Spectrometer', 'Spectrometer', lambda: self.Spec.integration_time_micros(self.SpecCheckTime))
+        # The Langmuir probe's server: every LANGMUIR_CHECK_PERIOD s, is it still answering? Asked in a thread of
+        # its own (AskLangmuir: a server that has gone takes seconds to say so, and the readings would wait for it),
+        # the answer taken at the next poll after it comes. Not while an experiment scans with it (that waits for
+        # the scans, and a failure there shows in its window)
+        if self.LangmuirOK and not getattr(self.Sweep, 'Langmuir', False):
+            if self.LangmuirCheck is not None and not self.LangmuirCheck[0].is_alive():
+                Answer, self.LangmuirCheck = self.LangmuirCheck[1].get('Answer'), None
+                def Answered(Answer=Answer):
+                    if Answer is not True:
+                        raise Answer if isinstance(Answer, Exception) else ConnectionError('no answer')
+                self.TryRead('Langmuir', 'Langmuir probe', Answered)
+            if self.LangmuirCheck is None and Start >= self.NextLangmuirCheck:
+                self.NextLangmuirCheck = Start + LANGMUIR_CHECK_PERIOD
+                self.LangmuirCheck = AskLangmuir(self.LangmuirURL)
         # While a sweep steps it reads STAT itself (and posts those readings), so no STAT read here then
         if self.PAText is not None and Start >= self.NextPARead and (self.Sweep is None or self.Sweep.PollStat()):
             self.NextPARead = Start + PA_POLL_PERIOD - 0.1   # 0.1 s slack so it keeps step with the poll
@@ -1458,9 +1622,41 @@ class Hardware(threading.Thread):
                 self.NextSpecCheck = time.monotonic() + SPEC_CHECK_PERIOD
             else:
                 self.Log('No Ocean Optics spectrometer found')
+        self.ConnectLangmuir()
         self.CommandedValve = None
         self.PostDevices()
         self.Post('scanning', False)
+
+    def ConnectLangmuir(self):
+        """Does the Impedans software's server answer at LangmuirURL? Then the Langmuir probe is connected:
+        its address and serial number go in the device list. Returns what it found, for the log and Connect."""
+        self.Failing.pop('Langmuir probe', None)
+        self.LangmuirCheck = None   # a check under way may have asked another address
+        try:
+            Serial, _ = self.Captured(ConF.ConnectToLangmuir, self.LangmuirURL)
+        except Exception as e:
+            self.LangmuirOK = False
+            self.Ports.pop('Langmuir', None)
+            Text = f'No Langmuir probe server answering at {self.LangmuirURL} ({type(e).__name__})'
+            self.Log(Text)
+            return Text
+        self.LangmuirOK = True
+        self.Ports['Langmuir'] = f'{self.LangmuirURL}   serial {Serial}'
+        self.NextLangmuirCheck = time.monotonic() + LANGMUIR_CHECK_PERIOD
+        Text = f'Langmuir probe: serial number {Serial} at {self.LangmuirURL}'
+        self.Log(Text)
+        return Text
+
+    def DoLangmuirConnect(self, URL):
+        """Connect in the added diagnostics window: use the Impedans server at URL from now on. Posts
+        ('langmuir_connect', answered, text) for the window, after the device list."""
+        if getattr(self.Sweep, 'Langmuir', False):
+            self.Post('langmuir_connect', False, 'Not now: an experiment is scanning with the Langmuir probe')
+            return
+        self.LangmuirURL = URL
+        Text = self.ConnectLangmuir()
+        self.PostDevices()
+        self.Post('langmuir_connect', self.LangmuirOK, Text)
 
     def DoDisconnect(self):
         self.ClosePorts()
@@ -1484,6 +1680,7 @@ class Hardware(threading.Thread):
             except Exception:
                 pass
         self.Butterfly = self.AlicatSer = self.VGC = self.Spec = None
+        self.LangmuirOK, self.LangmuirCheck = False, None   # nothing to close: it is a network server
         self.MFCs, self.Ports, self.Latest = [], {}, {}
         self.Failing = {Name: F for Name, F in self.Failing.items() if F[0] == 'PA'}   # the PA isn't closed here
 
@@ -1496,6 +1693,8 @@ class Hardware(threading.Thread):
             'MFCs': list(self.MFCs),
             'VGC': self.Ports.get('VGC') if self.VGC is not None else None,
             'Spectrometer': self.Ports.get('Spectrometer') if self.Spec is not None else None,
+            'Langmuir': self.Ports.get('Langmuir') if self.LangmuirOK else None,
+            'LangmuirURL': self.LangmuirURL,
             'PA': self.PAText,
             'PATried': self.PATried,
             'PAMaxPower': self.PAMaxPower,
@@ -1611,7 +1810,7 @@ class Hardware(threading.Thread):
             raise RuntimeError(f'{self.Sweep.Name} is using the PA: stop it first')
 
     def NoExperiment(self):
-        if isinstance(self.Sweep, ExperimentJob):   # the frequency sweep or the OES experiment
+        if isinstance(self.Sweep, ExperimentJob):   # the frequency sweep or the added diagnostics
             raise RuntimeError(f'{self.Sweep.Name} is setting the gas and pressure: stop it first')
 
     def DoPAForward(self, Watts):
@@ -1689,7 +1888,7 @@ class Hardware(threading.Thread):
             self.Post('sweep', 'running', 'Sweeping the plasma you lit...')
         self.TickSweep()   # lights the plasma (or sweeps) now, not at the next reading
 
-    # ---------- the experiments: frequency sweep (ExperimentJob) and OES (OESJob) ----------
+    # ---------- the experiments: frequency sweep (ExperimentJob) and added diagnostics (DiagnosticsJob) ----------
     def DoStartExperiment(self, Plan):
         Job = EXPERIMENT_JOBS[Plan.get('Kind', 'experiment')]
         try:
@@ -1703,10 +1902,15 @@ class Hardware(threading.Thread):
             for Gas in (Plan['Gas1'], Plan['Gas2']):
                 if Gas is not None and Gas['address'] not in Found:
                     raise RuntimeError(f"no MFC at address {Gas['address']} any more: Rescan devices")
-            Spectra = Plan.get('Spectrometer') or Job is OESJob
+            Spectra = Plan.get('Spectrometer')
+            Step = 1 if Job is DiagnosticsJob else 2   # the step of its window where the spectrometer is ticked
             if Spectra and self.Spec is None:
-                raise RuntimeError('no spectrometer connected: plug it in and Rescan devices'
-                                   + ('' if Job is OESJob else ', or untick the spectrometer on step 2'))
+                raise RuntimeError(f'no spectrometer connected: plug it in and Rescan devices, or untick it on step {Step}')
+            if Plan.get('Langmuir'):   # the Impedans software's server must answer now (File -> Server there)
+                Serial, _ = self.Captured(ConF.ConnectToLangmuir, Plan['LangmuirURL'])   # ConnectionError: not started
+                self.Failing.pop('Langmuir probe', None)   # it answers, whatever the last check in Poll said
+                self.LangmuirCheck = None                  # and one under way is out of date
+                self.Log(f"Langmuir probe: serial number {Serial} at {Plan['LangmuirURL']}")
             Lost = self.LostDevices()   # red in the device list: it would fail partway through
             Needed = ['Butterfly', 'Alicat', 'PA'] + (['Spectrometer'] if Spectra else [])
             if any(Key in Lost for Key in Needed):
@@ -1926,14 +2130,15 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.Hw = Hardware()
         self.Readings = deque(maxlen=int(PLOT_WINDOW / POLL_PERIOD * 1.5))
         self.Devices = {'Butterfly': None, 'Alicat': None, 'MFCs': [], 'VGC': None, 'Spectrometer': None,
+                        'Langmuir': None, 'LangmuirURL': self.Hw.LangmuirURL,
                         'PA': None, 'PATried': False, 'PAMaxPower': PA_MAX_POWER, 'Lost': {}}
         self.CurvesLoaded = self.JobRunning = self.Scanning = self.Closing = self.HardwareDone = False
         self.PAScanning = False
         self.SweepState = None     # None, or 'starting' / 'waiting' / 'running' while an RF sweep runs
         self.SweepWindow = None    # made the first time 'RF frequency sweep...' is pressed
-        # The experiments (frequency sweep, OES): one runs at a time, as both use the PA, the gas and the pressure
+        # The experiments (frequency sweep, added diagnostics): one runs at a time, as both use the PA, the gas and the pressure
         self.ExperimentState = None    # None, or 'starting' / 'waiting' / 'running' while an experiment runs
-        self.ExperimentKind = None     # which one: a key of EXPERIMENT_WINDOWS ('experiment' or 'oes')
+        self.ExperimentKind = None     # which one: a key of EXPERIMENT_WINDOWS ('experiment' or 'diagnostics')
         self.Experiments = {}          # kind -> its window, made the first time its button is pressed
         self.Target = None
         self.MFCRows, self.FlowLines, self.FlowFound = {}, {}, None
@@ -2220,10 +2425,10 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.ExperimentButton = QtWidgets.QPushButton('Frequency sweep experiment...', objectName='Primary',
                                                       clicked=lambda: self.OpenExperiment('experiment'))
         self.ExperimentButton.setToolTip('Opens the experiment window: parameters, experiment specifics, confirmation')
-        self.OESButton = QtWidgets.QPushButton('OES experiment...', objectName='Primary',
-                                               clicked=lambda: self.OpenExperiment('oes'))
-        self.OESButton.setToolTip('Opens the OES experiment window (RunExperiment.py): parameters, experiment specifics, '
-                                  'confirmation')
+        self.DiagnosticsButton = QtWidgets.QPushButton('Added diagnostics...', objectName='Primary',
+                                                       clicked=lambda: self.OpenExperiment('diagnostics'))
+        self.DiagnosticsButton.setToolTip('Opens the added diagnostics window (RunExperiment.py): diagnostics, parameters, '
+                                          'experiment specifics, confirmation')
         for Row, (Button, Text) in enumerate([
                 (self.SweepButton, 'Steps the PA frequency and saves forward and reflected power, Gamma and THERM3 '
                                    'at every step (the same sweep as RFFrequencySweep.py), at the gas and pressure '
@@ -2231,9 +2436,10 @@ class ChamberWindow(QtWidgets.QMainWindow):
                 (self.ExperimentButton, 'Runs that sweep at every flow, pressure (lowest first), gas mix and power '
                                         'you list, setting the gas and pressure itself (like ExperimentCode.py). '
                                         'Step 2 of its window can add an Ocean Optics spectrum at every frequency.'),
-                (self.OESButton, 'Optical emission spectroscopy, as RunExperiment.py: at every flow, pressure (lowest '
-                                 'first), gas mix, power and frequency you list, it takes Ocean Optics spectra, each with '
-                                 'a STAT read, setting the gas and pressure itself. Needs the spectrometer.')]):
+                (self.DiagnosticsButton, 'RunExperiment.py: at every flow, pressure (lowest first), gas mix, power and '
+                                         'frequency you list, it takes STAT reads, each with the diagnostics you tick '
+                                         'from the connected ones (Ocean Optics spectrum, Langmuir probe), setting the '
+                                         'gas and pressure itself.')]):
             Caption = QtWidgets.QLabel(Text, objectName='Caption', wordWrap=True)
             Grid.addWidget(Button, Row, 0)
             Grid.addWidget(Caption, Row, 1)
@@ -2249,7 +2455,7 @@ class ChamberWindow(QtWidgets.QMainWindow):
         self.SweepWindow.activateWindow()
 
     def OpenExperiment(self, Kind):
-        """Show an experiment's window ('experiment': frequency sweep, 'oes'), made the first time."""
+        """Show an experiment's window ('experiment': frequency sweep, 'diagnostics'), made the first time."""
         Window = self.Experiments.get(Kind)
         if Window is None:
             Window = self.Experiments[Kind] = EXPERIMENT_WINDOWS[Kind](self)
@@ -2395,6 +2601,17 @@ class ChamberWindow(QtWidgets.QMainWindow):
                 Window = self.RunningExperiment()
                 if Window is not None:
                     Window.ShowSpectrum(*Data)
+            elif Kind == 'langmuir_connect':   # (answered?, text): Connect in the added diagnostics window
+                Window = self.Experiments.get('diagnostics')
+                if Window is not None:
+                    Window.ShowLangmuirConnect(*Data)
+            elif Kind == 'experiment_langmuir':   # (text, a problem?): the Langmuir probe scanning, or its last result
+                Window = self.RunningExperiment()
+                if Window is not None:
+                    Window.ShowLangmuirResult(*Data)
+            elif Kind == 'pa_stat':   # a STAT read the experiment took while the Langmuir probe scans
+                if self.Devices['PA'] is not None:
+                    self.ShowPAReading(Data[0])
             elif Kind == 'target':   # a pressure set point the experiment is going to
                 self.Target = Data[0]
             elif Kind == 'closed':
@@ -2429,6 +2646,9 @@ class ChamberWindow(QtWidgets.QMainWindow):
             elif Key == 'PA' and not D['PATried']:
                 Color, State = GREY, 'Not initialized'
                 Detail.setText('Not initialized: press Initialize PA')
+            elif Key == 'Langmuir':   # a network address: say which one was asked
+                Color, State = RED, 'Not answering'
+                Detail.setText(f"{D.get('LangmuirURL')}\n{Missing}")
             else:
                 Color, State = RED, 'Not found'
                 Detail.setText(Missing)
@@ -2845,8 +3065,9 @@ class ExperimentWindow(QtWidgets.QDialog):
       3 Confirm and run: every sweep in the order it runs with the time estimate, then Start. The
         progress shows here while it runs.
     The experiment runs in the hardware thread (ExperimentJob). Closing this window doesn't stop it.
-    To add another diagnostic later, its settings go on page 2 (BuildSpecifics) in a group of their own.
-    OESWindow is this window for the OES experiment: the class settings below are what it changes.
+    DiagnosticsWindow is this window for the added diagnostics experiment: the class settings below are what it
+    changes. It has a step before these (DIAGNOSTICS_STEP): the diagnostics to take, and the specifics step then
+    shows only their settings. To add a diagnostic there, see DIAGNOSTICS.
     """
     KIND = 'experiment'     # names it to the main window (ExperimentKind) and to the hardware thread (EXPERIMENT_JOBS)
     TITLE = 'Frequency sweep experiment'
@@ -2886,6 +3107,18 @@ class ExperimentWindow(QtWidgets.QDialog):
         ('IntegrationTimeMax_us', 'Search up to', 100, 10000000, 0, ' µs'),
         ('IntegrationTimeStep_us', 'In steps of', 100, 10000000, 0, ' µs'),
     ]
+    LANGMUIR = False                 # True: the Langmuir probe group on the specifics page (added diagnostics)
+    LANGMUIR_TITLE = 'Langmuir probe (Impedans software over Ethernet, as in RunExperiment.py)'
+    # (setting, caption, low, high, decimals, suffix) of the Langmuir probe on the specifics page: settings of
+    # RunExperiment.py, but the scan time, which is only for the time estimates
+    LANGMUIR_FIELDS = [
+        ('LangmuirScansToAgree', 'Scans that must agree', 2, 10, 0, ''),
+        ('LangmuirTolerance', 'Agree within', 1, 100, 0, ' %'),
+        ('LangmuirMaxScans', 'Give up after', 2, 50, 0, ' scans'),
+        ('LangmuirScanSeconds', 'One scan takes about', 0.1, 600, 1, ' s'),
+    ]
+    DIAGNOSTICS_STEP = False         # True: a first step to tick the diagnostics (DiagnosticsWindow)
+    DIAGNOSTICS, DIAGNOSTIC_GROUPS, STILL_TO_ADD = [], {}, ''   # what that step lists (DiagnosticsWindow)
     PAGE_TITLES = ['Step 1 of 3: Parameters', 'Step 2 of 3: Experiment specifics', 'Step 3 of 3: Confirm and run']
     FILES_TEXT = ('ExperimentData.csv (one row per read: every input, then the time and the measurements), Sweeps/Sweep_001_'
                   '<flow>_<pressure>_<gas mix>_<power>.csv (one per sweep, saved after every read), Notes.txt and, with '
@@ -2914,8 +3147,14 @@ class ExperimentWindow(QtWidgets.QDialog):
         Scroll.viewport().setAutoFillBackground(False)
         Scroll.setMinimumWidth(self.Specifics.minimumSizeHint().width()   # so its scroll bar never covers it
                                + self.style().pixelMetric(QtWidgets.QStyle.PM_ScrollBarExtent))
-        for Page in (Parameters, Scroll, self.BuildConfirm()):
+        # The pages in order, and where each is: with DIAGNOSTICS_STEP the diagnostics come first
+        Pages = [Parameters, Scroll, self.BuildConfirm()]
+        if self.DIAGNOSTICS_STEP:
+            Pages.insert(0, self.BuildDiagnostics())   # after the specifics: its ticks show or hide their groups
+        for Page in Pages:
             self.Pages.addWidget(Page)
+        self.DiagnosticsPage = 0 if self.DIAGNOSTICS_STEP else None
+        self.ParametersPage, self.SpecificsPage, self.ConfirmPage = (Pages.index(Page) for Page in Pages[-3:])
         Layout.addWidget(self.Pages, 1)
 
         Buttons = QtWidgets.QHBoxLayout()
@@ -2939,9 +3178,9 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.GoTo(0)
         self.FitHeight()   # once every text is in
 
-    def FitHeight(self):
-        """As tall as step 2 (the tallest page) needs at this width, so it doesn't scroll, but no taller than
-        the screen the main window is on (step 2 scrolls there instead)."""
+    def FitHeight(self, Grow=False):
+        """As tall as the specifics step (the tallest page) needs at this width, so it doesn't scroll, but no
+        taller than the screen the main window is on (it scrolls there instead). Grow: never shorter than now."""
         self.layout().activate()   # gives the pages their size before the window is first shown
         Width = self.Pages.width()
         Needed = self.Specifics.heightForWidth(Width)
@@ -2949,7 +3188,8 @@ class ExperimentWindow(QtWidgets.QDialog):
             Needed = self.Specifics.sizeHint().height()
         Screen = QtGui.QGuiApplication.screenAt(self.Main.geometry().center()) or QtGui.QGuiApplication.primaryScreen()
         Room = Screen.availableGeometry().height() - 40   # keeps the title bar on the screen
-        self.resize(self.width(), max(400, min(self.height() - self.Pages.height() + Needed, Room)))
+        Height = max(400, min(self.height() - self.Pages.height() + Needed, Room))
+        self.resize(self.width(), max(Height, self.height()) if Grow else Height)
 
     def LoadDefaults(self):
         """Starting values of every box: RunExperiment.py's chamber settings, RFFrequencySweep.py's sweep."""
@@ -2959,9 +3199,159 @@ class ExperimentWindow(QtWidgets.QDialog):
         """Is this window's experiment the one running? (one experiment runs at a time)"""
         return self.Main.ExperimentState is not None and self.Main.ExperimentKind == self.KIND
 
+    def FilesText(self):
+        """The files it saves, under Save to on the specifics page."""
+        return self.FILES_TEXT
+
     def CountText(self, N, NF, R):
         """Page 3's first line: N sweeps of NF frequencies with R reads at each."""
         return f'{N} sweeps x {NF} frequencies x {R} reads = {N * NF * R} measurements'
+
+    # ---------- the diagnostics step (DIAGNOSTICS_STEP: the added diagnostics window's step 1) ----------
+    def BuildDiagnostics(self):
+        """
+        Step 1: a tick box for each diagnostic in DIAGNOSTICS, with its light and text from the main window's device
+        list. Only a connected one can be ticked (one ticked can always be unticked). The ticks are the diagnostics'
+        own Use boxes (hidden on the specifics step) and show or hide their settings there (SyncDiagnostics). The
+        Langmuir probe's server address can be changed here: Connect asks it (Hardware.DoLangmuirConnect).
+        """
+        D, Devices = self.Defaults, self.Main.Devices
+        Page = QtWidgets.QWidget(objectName='Central')
+        Box = QtWidgets.QVBoxLayout(Page)
+        Group = QtWidgets.QGroupBox('Diagnostics taken with every measurement')
+        Grid = QtWidgets.QGridLayout(Group)
+        Grid.addWidget(QtWidgets.QLabel(
+            'Every measurement is a STAT read of the PA. Tick the diagnostics to take with it: only connected ones can '
+            "be ticked (the lights are the main window's device list: Rescan devices there). The next steps show the "
+            'settings of the ones ticked. None ticked: just the STAT reads.', objectName='Caption', wordWrap=True),
+            0, 0, 1, 3)
+        self.DiagnosticChecks, self.DiagnosticRows = {}, {}
+        self.LangmuirAsking = False   # Connect pressed, no answer yet
+        Use = {'Spectrometer': self.UseSpectrometer, 'Langmuir': self.UseLangmuir}
+        Row = 1
+        for Key, Name, _, What in self.DIAGNOSTICS:
+            Check = QtWidgets.QCheckBox(Name, objectName='Medium')
+            Check.setChecked(Key in D['Diagnostics'] and Devices.get(Key) is not None)
+            Check.setToolTip(f"Ticked at the start when Diagnostics in RunExperiment.py has '{Key}' and it is connected")
+            Check.toggled.connect(self.SyncDiagnostics)
+            Dot = QtWidgets.QLabel()
+            Dot.setFixedSize(12, 12)
+            Detail = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
+            Grid.addWidget(Dot, Row, 0)
+            Grid.addWidget(Check, Row, 1, 1, 2)
+            Grid.addWidget(QtWidgets.QLabel(What, wordWrap=True), Row + 1, 1, 1, 2)
+            Grid.addWidget(Detail, Row + 2, 1, 1, 2)
+            Row += 3
+            if Key == 'Langmuir':   # its server address, and Connect to ask it
+                self.LangmuirAddress = QtWidgets.QLineEdit(Devices.get('LangmuirURL') or ConF.LangmuirURL)
+                self.LangmuirAddress.setToolTip('http://<IP address>:<port>, as the Server dialog of the Impedans '
+                                                'software (File -> Server) shows them. LangmuirURL in RunExperiment.py '
+                                                'to start with')
+                self.LangmuirAddress.textChanged.connect(lambda: self.LangmuirAddressInfo.setText(''))
+                self.LangmuirConnectButton = QtWidgets.QPushButton('Connect', clicked=self.ConnectLangmuir)
+                self.LangmuirConnectButton.setAutoDefault(False)
+                self.LangmuirConnectButton.setToolTip('Ask the Impedans server at this address (Rescan devices asks it too)')
+                self.LangmuirAddressInfo = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
+                Grid.addWidget(QtWidgets.QLabel('Server address', objectName='Caption'), Row, 1)
+                Grid.addWidget(self.LangmuirAddress, Row + 1, 1)
+                Grid.addWidget(self.LangmuirConnectButton, Row + 1, 2)
+                Grid.addWidget(self.LangmuirAddressInfo, Row + 2, 1, 1, 2)
+                Row += 3
+            Grid.setRowMinimumHeight(Row, 8)   # a gap before the next diagnostic
+            Row += 1
+            self.DiagnosticChecks[Key] = Check
+            self.DiagnosticRows[Key] = (Dot, Detail, Use[Key], self.DIAGNOSTIC_GROUPS[Key](self))
+        Grid.addWidget(QtWidgets.QLabel(f'Still to add: {self.STILL_TO_ADD}. Each gets a box here once its code is written '
+                                        "(see DIAGNOSTICS in this window's code).", objectName='Caption', wordWrap=True),
+                       Row, 1, 1, 2)
+        Grid.setColumnStretch(1, 1)
+        Box.addWidget(Group)
+        self.DiagnosticsInfo = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
+        Box.addWidget(self.DiagnosticsInfo)
+        Box.addStretch()
+        self.SyncDiagnostics()
+        return Page
+
+    def SyncDiagnostics(self):
+        """Step 1's ticks -> each diagnostic's own Use box (hidden on the specifics step), and its settings
+        shown there only when it is ticked."""
+        for Key, Check in self.DiagnosticChecks.items():
+            Dot, Detail, Use, Group = self.DiagnosticRows[Key]
+            Use.setChecked(Check.isChecked())
+            Group.setVisible(Check.isChecked())
+        self.FilesLabel.setText(f'Files: {self.FilesText()}.')
+        self.UpdateButtons()
+
+    def DiagnosticsProblems(self):
+        """What stops step 1 going on: a diagnostic ticked that isn't connected, or has stopped answering."""
+        if not self.DIAGNOSTICS_STEP:
+            return []
+        Devices, Lost, Problems = self.Main.Devices, self.Main.Devices.get('Lost', {}), []
+        for Key, Name, *_ in self.DIAGNOSTICS:
+            if not self.DiagnosticChecks[Key].isChecked():
+                continue
+            if Devices.get(Key) is None:
+                How = 'Connect below or Rescan devices' if Key == 'Langmuir' else 'plug it in and Rescan devices'
+                Problems.append(f'{Name}: not connected. {How}, or untick it.')
+            elif Key in Lost:
+                Problems.append(f"{Name}: not answering (red in the main window's device list). Check it and Rescan "
+                                'devices, or untick it.')
+        return Problems
+
+    def ShowDiagnostics(self):
+        """Step 1's lights and texts from the main window's device list, which boxes can be ticked, and what is
+        wrong. A diagnostic can be ticked only while it is connected, and unticked always."""
+        if not self.DIAGNOSTICS_STEP:
+            return
+        Devices, Lost = self.Main.Devices, self.Main.Devices.get('Lost', {})
+        for Key, Check in self.DiagnosticChecks.items():
+            Dot, Detail, Use, Group = self.DiagnosticRows[Key]
+            Text = Devices.get(Key)
+            if Text and Key in Lost:
+                Color, Say = RED, f'{Text}\nNot answering: {Lost[Key]}'
+            elif Text:
+                Color, Say = GREEN, f'Connected: {Text}'
+            elif Key == 'Langmuir':
+                Color, Say = RED, f"No answer at {Devices.get('LangmuirURL')}: is the Impedans software open with File -> " \
+                                  'Server turned on, and the address right? Then Connect.'
+            else:
+                Color, Say = RED, 'Not connected: plug it in and Rescan devices in the main window.'
+            Dot.setStyleSheet(f'background: {Color}; border-radius: 6px;')
+            Detail.setText(Say)
+            Check.setEnabled(Check.isChecked() or (Text is not None and Key not in Lost))
+        if hasattr(self, 'LangmuirConnectButton'):
+            Free = not self.Running() and not self.Main.Closing and not self.Main.Scanning
+            self.LangmuirConnectButton.setEnabled(Free and not self.LangmuirAsking)
+            self.LangmuirAddress.setEnabled(Free and not self.LangmuirAsking)
+        Problems = self.DiagnosticsProblems()
+        self.DiagnosticsInfo.setText('\n'.join(Problems) if Problems else f'Each measurement: {self.EachText()}.')
+        self.DiagnosticsInfo.setStyleSheet(f'color: {RED};' if Problems else '')
+
+    def EachText(self):
+        """What each measurement is: 'a STAT read, a spectrum and a Langmuir measurement' (the diagnostics ticked)."""
+        return AndList(['a STAT read', *(Said for Key, _, Said, _ in self.DIAGNOSTICS
+                                         if self.DiagnosticChecks[Key].isChecked())])
+
+    def ConnectLangmuir(self):
+        """Connect on step 1: ask the Impedans server at the address typed (the device list then shows how it went)."""
+        URL = self.LangmuirAddress.text().strip().rstrip('/')   # ScanLangmuir adds the /
+        if not re.fullmatch(r'https?://[^\s/:]+(:\d+)?', URL):
+            self.LangmuirAddressInfo.setText(f'Type it as http://<IP address>:<port>, e.g. {ConF.LangmuirURL}')
+            self.LangmuirAddressInfo.setStyleSheet(f'color: {RED};')
+            return
+        self.LangmuirAddress.setText(URL)
+        self.LangmuirAddressInfo.setStyleSheet('')
+        self.LangmuirAddressInfo.setText(f'Asking {URL} (up to 5 s)...')
+        self.LangmuirAsking = True   # Connect stays off until it answers (ShowLangmuirConnect)
+        self.UpdateButtons()
+        self.Main.Send('LangmuirConnect', URL)
+
+    def ShowLangmuirConnect(self, Answered, Text):
+        """What Connect found (Hardware.DoLangmuirConnect). The light above is the device list's."""
+        self.LangmuirAsking = False
+        self.LangmuirAddressInfo.setText(Text)
+        self.LangmuirAddressInfo.setStyleSheet('' if Answered else f'color: {RED};')
+        self.UpdateButtons()
 
     # ---------- page 1: parameters ----------
     def BuildParameters(self):
@@ -3181,9 +3571,10 @@ class ExperimentWindow(QtWidgets.QDialog):
 
         # Spectrometer: an OES spectrum after the STAT reads of every frequency, or after every read (SPECTRUM_EVERY;
         # ExperimentJob.TakeSpectrum)
-        Group = QtWidgets.QGroupBox(self.SPECTROMETER_TITLE)
+        Group = self.SpectrometerGroup = QtWidgets.QGroupBox(self.SPECTROMETER_TITLE)
         Grid = QtWidgets.QGridLayout(Group)
         self.UseSpectrometer = QtWidgets.QCheckBox(self.SPECTRUM_BOX)
+        self.UseSpectrometer.setVisible(not self.DIAGNOSTICS_STEP)   # there step 1 ticks it (SyncDiagnostics)
         if self.SPECTROMETER_REQUIRED:   # ticked for good (ShowSpectrometer keeps it greyed out)
             self.UseSpectrometer.setChecked(True)
             self.UseSpectrometer.setToolTip('Always on in this experiment')
@@ -3216,6 +3607,10 @@ class ExperimentWindow(QtWidgets.QDialog):
         Grid.addWidget(self.SpecInfo, 6, 0, 1, 4)
         Box.addWidget(Group)
 
+        if self.LANGMUIR:
+            self.LangmuirGroup = self.BuildLangmuir()
+            Box.addWidget(self.LangmuirGroup)
+
         Group = QtWidgets.QGroupBox('Save to')
         Grid = QtWidgets.QGridLayout(Group)
         self.FolderLabel = QtWidgets.QLabel(wordWrap=True)
@@ -3242,7 +3637,8 @@ class ExperimentWindow(QtWidgets.QDialog):
         Grid.addWidget(self.Append, 1, 0)
         Grid.addWidget(self.AppendBrowseButton, 1, 1)
         Grid.addWidget(self.AppendLabel, 2, 0, 1, 3)
-        Grid.addWidget(QtWidgets.QLabel(f'Files: {self.FILES_TEXT}.', objectName='Caption', wordWrap=True), 3, 0, 1, 3)
+        self.FilesLabel = QtWidgets.QLabel(f'Files: {self.FilesText()}.', objectName='Caption', wordWrap=True)
+        Grid.addWidget(self.FilesLabel, 3, 0, 1, 3)
         self.Notes = QtWidgets.QLineEdit(placeholderText='What is in the chamber etc. Saved in Notes.txt')
         Grid.addWidget(QtWidgets.QLabel('Notes', objectName='Caption'), 4, 0, 1, 3)
         Grid.addWidget(self.Notes, 5, 0, 1, 3)
@@ -3261,6 +3657,84 @@ class ExperimentWindow(QtWidgets.QDialog):
         Box.addStretch()
         return Page
 
+    def BuildLangmuir(self):
+        """The specifics page's Langmuir probe group (LANGMUIR): a Langmuir measurement after every read
+        (ExperimentJob.MeasureLangmuir). Its starting values are the Langmuir settings of RunExperiment.py. It is
+        ticked on step 1 (UseLangmuir is that tick, kept hidden here) and its server address is set there too."""
+        D = self.Defaults
+        Group = QtWidgets.QGroupBox(self.LANGMUIR_TITLE)
+        Grid = QtWidgets.QGridLayout(Group)
+        self.UseLangmuir = QtWidgets.QCheckBox('Langmuir probe')
+        self.UseLangmuir.setVisible(False)   # step 1 ticks it (SyncDiagnostics)
+        self.UseLangmuir.toggled.connect(self.UpdateButtons)
+        Grid.addWidget(self.UseLangmuir, 0, 0, 1, 4)
+        Values = {'LangmuirScansToAgree': D['LangmuirScansToAgree'], 'LangmuirTolerance': D['LangmuirTolerance'] * 100,
+                  'LangmuirMaxScans': D['LangmuirMaxScans'], 'LangmuirScanSeconds': LANGMUIR_SCAN_SECONDS}
+        Tips = {'LangmuirScansToAgree': 'LangmuirScansToAgree in RunExperiment.py: their Vp, Ne and Te must agree',
+                'LangmuirTolerance': 'LangmuirTolerance in RunExperiment.py: (max - min) / mean of each, at most this',
+                'LangmuirMaxScans': 'LangmuirMaxScans in RunExperiment.py: then the values are NaN, the curves still saved',
+                'LangmuirScanSeconds': 'Only for the time estimates: how long one scan takes with the settings in the '
+                                       'Impedans software'}
+        self.LangmuirSpins = {}
+        for Column, (Key, Caption, Low, High, Decimals, Suffix) in enumerate(self.LANGMUIR_FIELDS):
+            Spin = self.Main.Spin(Low, High, Decimals, Values[Key], Suffix)
+            Spin.setToolTip(Tips[Key])
+            Spin.valueChanged.connect(self.UpdateButtons)
+            Grid.addWidget(QtWidgets.QLabel(Caption, objectName='Caption'), 1, Column)
+            Grid.addWidget(Spin, 2, Column)
+            self.LangmuirSpins[Key] = Spin
+        self.LangmuirInfo = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
+        Grid.addWidget(self.LangmuirInfo, 3, 0, 1, 4)
+        return Group
+
+    def LangmuirSettings(self):
+        """The Langmuir settings, as the plan (and RunExperiment.py) names them: Langmuir (ticked on step 1),
+        LangmuirURL (the server the main window's device list asked: Connect on step 1 changes it),
+        LangmuirScansToAgree, LangmuirTolerance (0.15 = 15 %), LangmuirMaxScans, LangmuirScanSeconds.
+        Just Langmuir False in a window without the group."""
+        if not self.LANGMUIR:
+            return {'Langmuir': False}
+        S = {Key: Spin.value() for Key, Spin in self.LangmuirSpins.items()}
+        return {'Langmuir': self.UseLangmuir.isChecked(),
+                'LangmuirURL': self.Main.Devices.get('LangmuirURL') or ConF.LangmuirURL,
+                'LangmuirScansToAgree': int(round(S['LangmuirScansToAgree'])),
+                'LangmuirTolerance': S['LangmuirTolerance'] / 100,
+                'LangmuirMaxScans': int(round(S['LangmuirMaxScans'])),
+                'LangmuirScanSeconds': S['LangmuirScanSeconds']}
+
+    def LangmuirProblem(self):
+        """What stops the Langmuir settings being used ('' if nothing). Whether it is connected is step 1's
+        (DiagnosticsProblems), and Start asks its server once more (Hardware.DoStartExperiment)."""
+        if not self.LANGMUIR or not self.UseLangmuir.isChecked():
+            return ''
+        S = self.LangmuirSettings()
+        if S['LangmuirMaxScans'] < S['LangmuirScansToAgree']:
+            return (f'Langmuir: "Give up after" must be at least the {S["LangmuirScansToAgree"]} scans that '
+                    'must agree.')
+        return ''
+
+    def ShowLangmuirSettings(self):
+        """Grey out the Langmuir settings while it is off and say what it will do (or what is wrong)."""
+        if not self.LANGMUIR:
+            return
+        On = self.UseLangmuir.isChecked()
+        for Spin in self.LangmuirSpins.values():
+            Spin.setEnabled(On)
+        Problem = self.LangmuirProblem()
+        if Problem:
+            Text = Problem
+        elif not On:
+            Text = 'Off.'
+        else:
+            S = self.LangmuirSettings()
+            Most = S['LangmuirMaxScans'] * (S['LangmuirScanSeconds'] + LANGMUIR_SCAN_OVERHEAD)
+            Text = (f"At least {Duration(LangmuirEstimate(S))} per measurement ({S['LangmuirScansToAgree']} scans), up "
+                    f'to {Duration(Most)} when scans have to be retaken. The scans use the settings selected in the '
+                    f"Impedans software at {S['LangmuirURL']}. The row gets the mean Vp, Vf, Ne and Te and the path of "
+                    'its I-V curves in Langmuir/.')
+        self.LangmuirInfo.setText(Text)
+        self.LangmuirInfo.setStyleSheet(f'color: {RED};' if Problem else '')
+
     def SpectrometerSettings(self):
         """The spectrometer settings on page 2, as the plan (and RunExperiment.py) names them."""
         S = {Key: Spin.value() for Key, Spin in self.SpecSpins.items()}
@@ -3274,7 +3748,7 @@ class ExperimentWindow(QtWidgets.QDialog):
         """What stops the spectrometer settings being used ('' if nothing)."""
         if not self.UseSpectrometer.isChecked():
             return ''
-        Or = '' if self.SPECTROMETER_REQUIRED else ', or untick it'
+        Or = '' if self.SPECTROMETER_REQUIRED else ', or untick it' + (' on step 1' if self.DIAGNOSTICS_STEP else '')
         if self.Main.Devices.get('Spectrometer') is None:
             return f'No spectrometer connected: plug it in and Rescan devices in the main window{Or}.'
         if 'Spectrometer' in self.Main.Devices.get('Lost', {}):
@@ -3286,8 +3760,9 @@ class ExperimentWindow(QtWidgets.QDialog):
         return ''
 
     def SpecificProblems(self):
-        """What stops page 2 going on: the file to append to, the spectrometer."""
-        return [Problem for Problem in (self.AppendProblem, self.SpectrometerProblem()) if Problem]
+        """What stops page 2 going on: the file to append to, the spectrometer, the Langmuir probe."""
+        return [Problem for Problem in (self.AppendProblem, self.SpectrometerProblem(), self.LangmuirProblem())
+                if Problem]
 
     def ShowSpectrometer(self):
         """Grey out the spectrometer settings not in use and say what it will do (or what is wrong)."""
@@ -3409,7 +3884,8 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.Status.setMinimumHeight(2 * self.Status.fontMetrics().lineSpacing() + 8)
         self.LastRead = QtWidgets.QLabel('', objectName='Caption', wordWrap=True)
         self.LastSpectrum = QtWidgets.QLabel('', objectName='Caption', wordWrap=True)
-        for Widget in (self.Progress, self.Status, self.LastRead, self.LastSpectrum):
+        self.LastLangmuir = QtWidgets.QLabel('', objectName='Caption', wordWrap=True)
+        for Widget in (self.Progress, self.Status, self.LastRead, self.LastSpectrum, self.LastLangmuir):
             Box.addWidget(Widget)
         return Page
 
@@ -3427,6 +3903,7 @@ class ExperimentWindow(QtWidgets.QDialog):
                     FirstSweep=self.AppendLast + 1 if self.Appending() else 1,   # shown on page 3; the run reads the file again
                     Notes=self.Notes.text().strip(), EndSafe=self.EndSafe.isChecked())
         Plan.update(self.SpectrometerSettings())   # Spectrometer, SpectraToAverage, IntegrationTime_us, ...
+        Plan.update(self.LangmuirSettings())       # Langmuir, LangmuirURL, LangmuirScansToAgree, ...
         return Plan
 
     def FillConfirm(self):
@@ -3488,6 +3965,13 @@ class ExperimentWindow(QtWidgets.QDialog):
                             f"{P['IntegrationTimeMin_us']}-{P['IntegrationTimeMax_us']} µs" if P['SearchIntegrationTime']
                             else f"integration time {P['IntegrationTime_us']} µs")
                          + '. The background is taken at the end, once RF is off.')
+        if P['Langmuir']:
+            Count = N * NF * R
+            Lines.append(f"Langmuir probe: a measurement after every STAT read{' and its spectrum' if P['Spectrometer'] else ''} "
+                         f"({Count}, at least "
+                         f"{Duration(Count * LangmuirEstimate(P))} of the time above, more when scans are retaken), "
+                         f"{P['LangmuirScansToAgree']} scans agreeing within {P['LangmuirTolerance'] * 100:g} % (at most "
+                         f"{P['LangmuirMaxScans']} scans), from {P['LangmuirURL']}. Start checks that it answers.")
         if M.JobRunning:
             Lines.append('The pressure / valve set point running in the main window is cancelled.')
         Lines.append('At the end, on Stop, a trip or an error: RF off'
@@ -3500,19 +3984,24 @@ class ExperimentWindow(QtWidgets.QDialog):
             Lines.append(f'Saves in {self.FolderText()}')
             if self.Folder is not None and (self.Folder / 'ExperimentData.csv').exists():
                 Lines.append(f'{self.Folder.name} already has an ExperimentData.csv: it will be replaced, and sweep '
-                             'files with the same names too (tick Append on step 2 to add to it instead).')
+                             f'files with the same names too (tick Append on step {self.SpecificsPage + 1} to add to it instead).')
         self.Info.setText('\n'.join(Lines))
 
     def Next(self):
         Page = self.Pages.currentIndex()
-        if Page == 0:
+        if Page == self.DiagnosticsPage and self.DiagnosticsProblems():
+            return
+        if Page == self.ParametersPage:
             self.CheckParameters()
             if self.Problems:
                 return
-        if Page == 1:
-            self.CheckParameters()   # devices may have changed since page 1
+        if Page == self.SpecificsPage:
+            if self.DiagnosticsProblems():   # devices may have changed since the diagnostics step
+                self.GoTo(self.DiagnosticsPage)
+                return
+            self.CheckParameters()   # devices may have changed since the parameters step
             if self.Problems:
-                self.GoTo(0)
+                self.GoTo(self.ParametersPage)
                 return
             self.ShowSaveTo()   # the file to append to may have changed since it was picked
             if self.SpecificProblems():
@@ -3521,8 +4010,10 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.GoTo(Page + 1)
 
     def GoTo(self, Page):
-        self.Pages.setCurrentIndex(max(0, min(Page, 2)))
+        self.Pages.setCurrentIndex(max(0, min(Page, self.Pages.count() - 1)))
         self.Heading.setText(self.PAGE_TITLES[self.Pages.currentIndex()])
+        if self.DIAGNOSTICS_STEP and self.Pages.currentIndex() == self.SpecificsPage:
+            self.FitHeight(Grow=True)   # the diagnostics ticked may have made it taller
         self.UpdateButtons()
 
     def Start(self):
@@ -3541,6 +4032,7 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.Progress.setValue(0)
         self.LastRead.setText('')
         self.LastSpectrum.setText('')
+        self.LastLangmuir.setText('')
         self.Status.setText('Starting...')
         self.Main.Send('StartExperiment', self.Plan)
         self.Main.UpdateButtons()   # every window: gas, pressure, PA and the sweep's Start lock at once
@@ -3552,8 +4044,8 @@ class ExperimentWindow(QtWidgets.QDialog):
     # ---------- progress ----------
     def ShowState(self, State, Text):
         self.Status.setText(Text)
-        if State == 'done' and self.Pages.currentIndex() != 2:
-            self.GoTo(2)   # 'not started' shows where the progress goes
+        if State == 'done' and self.Pages.currentIndex() != self.ConfirmPage:
+            self.GoTo(self.ConfirmPage)   # 'not started' shows where the progress goes
         self.UpdateButtons()
 
     def ShowAt(self, Index):
@@ -3580,6 +4072,12 @@ class ExperimentWindow(QtWidgets.QDialog):
                                   + ('   SATURATED: lower "Highest peak aimed at" or the integration time' if Saturated else ''))
         self.LastSpectrum.setStyleSheet(f'color: {RED};' if Saturated else '')
 
+    def ShowLangmuirResult(self, Text, Problem):
+        """The Langmuir probe scanning, or its last measurement (ExperimentJob.MeasureLangmuir); red when the scans
+        didn't agree or failed."""
+        self.LastLangmuir.setText(Text)
+        self.LastLangmuir.setStyleSheet(f'color: {RED};' if Problem else '')
+
     def UpdateButtons(self):
         if not hasattr(self, 'StartButton'):   # still being built
             return
@@ -3590,10 +4088,14 @@ class ExperimentWindow(QtWidgets.QDialog):
         Page = self.Pages.currentIndex()
         self.BackButton.setVisible(Page > 0)
         self.BackButton.setEnabled(Free)
-        self.NextButton.setVisible(Page < 2)
+        self.NextButton.setVisible(Page < self.ConfirmPage)
+        self.ShowDiagnostics()
         self.ShowSpectrometer()
-        self.NextButton.setEnabled(Free and not (Page == 0 and self.Problems) and not (Page == 1 and self.SpecificProblems()))
-        self.StartButton.setVisible(Page == 2)
+        self.ShowLangmuirSettings()
+        self.NextButton.setEnabled(Free and not (Page == self.DiagnosticsPage and self.DiagnosticsProblems())
+                                   and not (Page == self.ParametersPage and self.Problems)
+                                   and not (Page == self.SpecificsPage and self.SpecificProblems()))
+        self.StartButton.setVisible(Page == self.ConfirmPage)
         Other = M.ExperimentState is not None and not Running   # the other experiment is running
         self.StartButton.setEnabled(Free and not Other and self.Plan is not None and not self.Problems
                                     and M.SweepState is None and not M.PAScanning)
@@ -3601,7 +4103,7 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.PlasmaButton.setVisible(Running and M.ExperimentState == 'waiting')
         self.StopButton.setVisible(Running)
         self.StopButton.setEnabled(not M.Closing)
-        for Index in (0, 1):   # nothing changes under a running experiment
+        for Index in range(self.ConfirmPage):   # nothing changes under a running experiment
             self.Pages.widget(Index).setEnabled(Free)
         for Key in ('SparkFrequency', 'SparkPower'):
             self.Spins[Key].setEnabled(not self.NoSpark.isChecked())
@@ -3612,17 +4114,22 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.DefaultFolderButton.setEnabled(self.Folder is not None and not Appending)
 
 
-class OESWindow(ExperimentWindow):
+class DiagnosticsWindow(ExperimentWindow):
     """
-    OES experiment, RunExperiment.py in the GUI: the same three steps as the frequency sweep experiment, but
-    at every condition (flow, pressure, gas mix, power) it goes through a list of frequencies and makes NData
-    measurements at each, every one a STAT read and then a spectrum (OESJob), so the spectrometer is needed.
-    Its files have the same columns as the frequency sweep experiment's, so the same scripts read them: Sweep
-    is the condition, Read the measurement.
+    Added diagnostics, RunExperiment.py in the GUI. A first step ticks the diagnostics to take, from a list of
+    them with their lights from the main window's device list (only connected ones can be ticked), then the same
+    three steps as the frequency sweep experiment, the specifics showing only the settings of those ticked. At
+    every condition (flow, pressure, gas mix, power) it goes through a list of frequencies and makes NData
+    measurements at each, every one a STAT read and then the diagnostics ticked (DiagnosticsJob). Its files have
+    the same columns as the frequency sweep experiment's, so the same scripts read them: Sweep is the condition,
+    Read the measurement.
+    To add a diagnostic: a line in DIAGNOSTICS (and in DEVICES, so Rescan devices looks for it), its settings
+    group on the specifics page (BuildSpecifics, with a hidden Use tick box) in DIAGNOSTIC_GROUPS, its tick in
+    BuildDiagnostics' Use, and its measurement in ExperimentJob.MeasureAfterRead.
     """
-    KIND = 'oes'
-    TITLE = 'OES experiment'
-    FOLDER_PREFIX = OESJob.FOLDER_PREFIX
+    KIND = 'diagnostics'
+    TITLE = 'Added diagnostics'
+    FOLDER_PREFIX = DiagnosticsJob.FOLDER_PREFIX
     RUN_ORDER = ('Run order, as in RunExperiment.py: for each flow, each pressure (lowest first), each gas mix, each '
                  'power and each frequency (in the order typed), the measurements.')
     SPECIFIC_TITLE = 'Measurements at every frequency (as RunExperiment.py)'
@@ -3630,28 +4137,53 @@ class OESWindow(ExperimentWindow):
                'GasSettleTime': 'GasSettleTime in RunExperiment.py', 'SparkFrequency': 'SparkFrequency in RunExperiment.py',
                'SparkPower': 'SparkPower in RunExperiment.py'}
     SPECTRUM_EVERY = 'read'
-    SPECTROMETER_REQUIRED = True
     SPECTROMETER_TITLE = 'Spectrometer (Ocean Optics OES, as in RunExperiment.py)'
-    SPECTRUM_BOX = 'A spectrum right after every STAT read (always, in the OES experiment)'
+    SPECTRUM_BOX = 'A spectrum right after every STAT read'
+    LANGMUIR = True
+    DIAGNOSTICS_STEP = True
+    # The diagnostics on step 1, in this order: (key in DEVICES and in Diagnostics in RunExperiment.py, name, what
+    # one is called in a sentence, what it takes), and the group of its settings on the specifics page
+    DIAGNOSTICS = [
+        ('Spectrometer', 'Spectrometer (Ocean Optics)', 'a spectrum',
+         'An OES spectrum after every STAT read, integration time searched as in RunExperiment.py (Spectra/, and the '
+         'background at the end, once RF is off).'),
+        ('Langmuir', 'Langmuir probe (Impedans)', 'a Langmuir measurement',
+         'A Langmuir measurement after every STAT read (after the spectrum): scans until enough agree, using the scan '
+         'settings selected in the Impedans software. The mean Vp, Vf, Ne and Te go in the row, the I-V curves in '
+         'Langmuir/.'),
+    ]
+    DIAGNOSTIC_GROUPS = {'Spectrometer': lambda Window: Window.SpectrometerGroup,
+                         'Langmuir': lambda Window: Window.LangmuirGroup}
+    STILL_TO_ADD = 'hairpin probe, RGA, TDLAS'
+    PAGE_TITLES = ['Step 1 of 4: Diagnostics', 'Step 2 of 4: Parameters', 'Step 3 of 4: Experiment specifics',
+                   'Step 4 of 4: Confirm and run']
     PROGRESS_FORMAT = '%v / %m measurements'
     LIST_FIELDS = [*ExperimentWindow.LIST_FIELDS[:-1],   # frequencies: the list in RunExperiment.py, not a range
                    ('Frequencies', 'Frequencies', 'Frequencies (MHz)', 'MHz', 'Frequencies')]
     SPECIFIC_FIELDS = [('ReadsPerStep', 'Measurements at every frequency', 1, 50, 0, ''),
                        *ExperimentWindow.SPECIFIC_FIELDS[1:]]
-    FILES_TEXT = ('ExperimentData.csv (one row per measurement: every input, then the time, the STAT read and the '
-                  'chamber readings), Sweeps/Sweep_001_<flow>_<pressure>_<gas mix>_<power>.csv (one per condition, '
-                  'saved after every measurement), Spectra/ (one CSV per measurement, and the background) and Notes.txt')
 
     def LoadDefaults(self):
         """Starting values of every box: the User Inputs at the top of RunExperiment.py."""
-        return OESDefaults()
+        return DiagnosticsDefaults()
+
+    def FilesText(self):
+        Files = ['ExperimentData.csv (one row per measurement: every input, then the time, the STAT read, the chamber '
+                 'readings' + (' and the Langmuir means and file' if self.UseLangmuir.isChecked() else '') + ')',
+                 'Sweeps/Sweep_001_<flow>_<pressure>_<gas mix>_<power>.csv (one per condition, saved after every '
+                 'measurement)']
+        if self.UseSpectrometer.isChecked():
+            Files.append('Spectra/ (one CSV per measurement, and the background)')
+        if self.UseLangmuir.isChecked():
+            Files.append('Langmuir/ (the I-V curves of every measurement)')
+        return ', '.join(Files) + ' and Notes.txt'
 
     def CountText(self, N, NF, R):
         return (f'{N} sweeps (one per condition) x {NF} frequencies x {R} measurements = {N * NF * R} measurements, '
-                'each a STAT read and a spectrum')
+                f'each {self.EachText()}')
 
 
-EXPERIMENT_WINDOWS = {'experiment': ExperimentWindow, 'oes': OESWindow}   # ExperimentKind -> its window
+EXPERIMENT_WINDOWS = {'experiment': ExperimentWindow, 'diagnostics': DiagnosticsWindow}   # ExperimentKind -> its window
 
 
 def Main():

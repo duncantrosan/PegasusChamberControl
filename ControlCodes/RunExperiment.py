@@ -18,6 +18,11 @@ SearchIntegrationTime, a quick spectrum picks the integration time that puts the
 near TargetCounts, the averaged spectrum is taken at it and saved in Spectra/ with that
 integration time's background subtracted too.
 
+Langmuir probe (Impedans software over Ethernet, ConF.ScanAndCheckLangmuirData): at every row it
+scans until LangmuirScansToAgree scans agree within LangmuirTolerance. Their mean Vp, Vf, Ne and
+Te go in the row; the I-V curves (the mean and each scan) go in Langmuir/ and the row keeps that
+file's path from the main folder. The scan settings are the ones selected in the Impedans software.
+
 Safety
     - The inputs are checked before any hardware is touched: every pressure must
       be reachable on the pressure-flow curves at every flow.
@@ -77,7 +82,7 @@ Frequencies = [2450, 2400, 2350]   # MHz
 NData = 3                          # measurements (rows) at every setting
 
 # Diagnostics run at every setting: add or remove names to match what is in the chamber.
-# Written so far: 'Spectrometer' (Ocean Optics), 'TripleGauge' (INFICON VGC501)
+# Written so far: 'Spectrometer' (Ocean Optics), 'TripleGauge' (INFICON VGC501), 'Langmuir' (Impedans)
 Diagnostics = ['Spectrometer']
 
 # Spectrometer (Ocean Optics, when 'Spectrometer' is in Diagnostics)
@@ -91,10 +96,17 @@ IntegrationTimeMin_us = 10000      # µs: the search picks from Min to Max in st
 IntegrationTimeMax_us = 100000     # (plasma off) is taken at each of them before the plasma is lit,
 IntegrationTimeStep_us = 5000      # so fewer steps = a shorter wait at the start
 
+# Langmuir probe (Impedans, when 'Langmuir' is in Diagnostics). The scan settings (voltage range,
+# averaging) are whatever is selected in the Impedans software, and File -> Server must be on there
+LangmuirURL = 'http://192.168.10.202:8000'   # 'http://<IP address>:<port>' shown in the Impedans Server dialog
+LangmuirScansToAgree = 3           # scans whose Vp, Ne and Te must agree with each other
+LangmuirTolerance = 0.15           # how close: 0.15 = all within 15 % of each other
+LangmuirMaxScans = 10              # scans before giving up: the row then gets NaN, the curves are still saved
+
 # RF
-SparkFrequency = 2286              # MHz: RF goes on here first to light the plasma
+SparkFrequency = 2414              # MHz: RF goes on here first to light the plasma
 SparkPower = 100                   # W forward, to light the plasma
-MaxReflectedPower = 100            # W: above this the experiment stops and RF goes off
+MaxReflectedPower = 140            # W: above this the experiment stops and RF goes off
 
 # Waits
 GasSettleTime = 10                 # s after changing the gas, before setting the pressure
@@ -115,7 +127,7 @@ Notes = ''                         # what is in the chamber etc. Saved in Notes.
 
 #%% Check the inputs (no hardware is touched yet)
 ALICAT_GAS_NAMES = {'Argon': 'Ar', 'Nitrogen': 'N2', 'Oxygen': 'O2'}   # gas -> name the Alicat reports
-SUPPORTED_DIAGNOSTICS = ['Spectrometer', 'TripleGauge']   # still to write: 'LangmuirProbe', 'HairpinProbe', 'RGA', 'TDLAS'
+SUPPORTED_DIAGNOSTICS = ['Spectrometer', 'TripleGauge', 'Langmuir']   # still to write: 'HairpinProbe', 'RGA', 'TDLAS'
 DATA_FILES_FOLDER = MainFolder / 'DataFiles'              # every run gets a folder in here
 SATURATION_COUNTS = 0.9 * 200000   # a spectrum peak at or above this is saturated (as ConF.TakeSpectra)
 
@@ -130,6 +142,10 @@ if DataFrameToAppend is None and not AddDateToFolderName and (DATA_FILES_FOLDER 
                      'AddDateToFolderName = True, or add to it with DataFrameToAppend')
 if DataFrameToAppend is not None and not pathlib.Path(DataFrameToAppend).exists():
     raise ValueError(f'DataFrameToAppend: {DataFrameToAppend} is not there')
+if 'Langmuir' in Diagnostics and not (
+        LangmuirScansToAgree >= 2 and LangmuirMaxScans >= LangmuirScansToAgree and LangmuirTolerance > 0):
+    raise ValueError('Langmuir: needs LangmuirScansToAgree >= 2, LangmuirMaxScans >= LangmuirScansToAgree '
+                     'and LangmuirTolerance > 0')
 
 # Integration times: the ones the search picks from, or just IntegrationTime_us
 if SearchIntegrationTime:
@@ -227,10 +243,11 @@ def FindIntegrationTime():
     return Time
 
 
-def SpectrumFileName(Row):
-    """'Spectrum_0012_20sccm_100mTorr_0.2pctN2_30W_2450MHz_r1.csv': the point first so they sort in run order."""
+def SettingsFileName(Prefix, Row):
+    """'<Prefix>_0012_20sccm_100mTorr_0.2pctN2_30W_2450MHz_r1.csv', e.g. Prefix 'Spectrum': the point first
+    so they sort in run order."""
     Gas2Text = f"_{Row['Gas2_Percent']:g}pct{ALICAT_GAS_NAMES[Gas2]}" if Gas2 is not None else ''
-    return (f"Spectrum_{Row['Point']:04d}_{Row['Flow_sccm']:g}sccm_{Row['PressureSetpoint_mTorr']:g}mTorr{Gas2Text}_"
+    return (f"{Prefix}_{Row['Point']:04d}_{Row['Flow_sccm']:g}sccm_{Row['PressureSetpoint_mTorr']:g}mTorr{Gas2Text}_"
             f"{Row['Power_W']:g}W_{Row['Frequency_MHz']:g}MHz_r{Row['Repeat']}.csv")
 
 
@@ -247,7 +264,7 @@ def MeasureSpectrum(Row):
     integration time subtracted too. The row keeps the file's path from the main folder."""
     Time = FindIntegrationTime() if SearchIntegrationTime else IntegrationTimes[0]
     Wavelength, Intensity = ConF.TakeAveragedData(Spec, Time, SpectraToAverage)
-    File = SpectraFolder / SpectrumFileName(Row)
+    File = SpectraFolder / SettingsFileName('Spectrum', Row)
     pd.DataFrame({'Wavelength_nm': Wavelength,
                   'Intensity_counts': Intensity,
                   'BackgroundSubtracted_counts': Intensity - Backgrounds[Time]}).to_csv(File, index=False)
@@ -266,6 +283,29 @@ def MeasureTripleGauge():
     except Exception as e:
         print(f'Triple gauge read failed: {e}')
         return {'Pressure_TripleGauge': np.nan}
+
+
+def MeasureLangmuir(Row):
+    """
+    Diagnostic 'Langmuir': scans until LangmuirScansToAgree scans agree (ConF.ScanAndCheckLangmuirData).
+    The row gets their mean Vp, Vf, Ne and Te (the Impedans software's own analysis; Te is its EEPF_kTe)
+    and the path, from the main folder, of the CSV in Langmuir/ with the I-V curves:
+        Voltage_V, Current_Mean, Current_Scan1, Current_Scan2, ...   (the scans that agreed)
+    If no scans agree, the values are NaN and Langmuir_Agreed is False, but every scan's curve is still
+    saved (Voltage_Scan1_V, Current_Scan1, ...) for your own analysis. If the server can't be reached the
+    row gets NaN and no file, and the experiment goes on.
+    """
+    try:
+        Scans, Means = ConF.ScanAndCheckLangmuirData(LangmuirURL, MaxScans=LangmuirMaxScans,
+                                                     NumAgree=LangmuirScansToAgree, Tolerance=LangmuirTolerance)
+    except Exception as e:
+        print(f'Langmuir probe failed: {e}')
+        Values, _ = ConF.LangmuirSummary(None, None)
+        return {'Langmuir_File': '', **Values}
+    Values, Curves = ConF.LangmuirSummary(Scans, Means)   # the same columns as the GUI's OES experiment
+    File = LangmuirFolder / SettingsFileName('Langmuir', Row)
+    Curves.to_csv(File, index=False)
+    return {'Langmuir_File': FromMainFolder(File), **Values}
 
 
 def SaveData():
@@ -298,6 +338,8 @@ def MeasureAndSave(Settings):
         Row.update(MeasureSpectrum(Row))
     if 'TripleGauge' in Diagnostics:
         Row.update(MeasureTripleGauge())
+    if 'Langmuir' in Diagnostics:
+        Row.update(MeasureLangmuir(Row))
 
     Data.append(Row)
     SaveData()
@@ -390,6 +432,7 @@ else:
 OutputFolder = OutputFile.parent
 SpectraFolder = OutputFolder / 'Spectra'                    # one CSV per spectrum
 BackgroundFile = SpectraFolder / f'Background_{RunStart}.csv'   # plasma off, one column per integration time
+LangmuirFolder = OutputFolder / 'Langmuir'                  # one CSV of I-V curves per row
 OutputFolder.mkdir(parents=True, exist_ok=True)
 with open(OutputFolder / 'Notes.txt', 'a', encoding='utf-8') as File:   # 'a': each run adds its own section
     File.write(f'Run started {RunStart}\nNotes: {Notes}\nDiagnostics: {Diagnostics}\n'
@@ -399,6 +442,10 @@ with open(OutputFolder / 'Notes.txt', 'a', encoding='utf-8') as File:   # 'a': e
                    + (f'searched for {TargetCounts:.0f} counts among {IntegrationTimeMin_us}-{IntegrationTimeMax_us} us '
                       f'in {IntegrationTimeStep_us} us steps' if SearchIntegrationTime else f'{IntegrationTime_us} us')
                    + f'. Background: {FromMainFolder(BackgroundFile)}\n')
+    if 'Langmuir' in Diagnostics:
+        File.write(f'Langmuir probe: {LangmuirURL}, scan settings as selected in the Impedans software. Each row is '
+                   f'the mean of {LangmuirScansToAgree} scans agreeing within {LangmuirTolerance * 100:g} % '
+                   f'(at most {LangmuirMaxScans} scans). I-V curves in {FromMainFolder(LangmuirFolder)}\n')
     File.write('\n')
 print(f'Saving to {OutputFile}')
 
@@ -454,6 +501,10 @@ try:
 
     if 'TripleGauge' in Diagnostics:
         VGCSer = ConF.ConnectToVGC501()
+
+    if 'Langmuir' in Diagnostics:
+        ConF.ConnectToLangmuir(LangmuirURL)   # stops here if the Impedans server can't be reached
+        LangmuirFolder.mkdir(exist_ok=True)
 
     # ---------- Light the plasma at the first gas mix and pressure ----------
     SetGasMix(FlowRates[0], Gas2Percents[0])

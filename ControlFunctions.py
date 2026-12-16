@@ -17,6 +17,8 @@ import re
 import pandas as pd
 import matplotlib.pyplot as plt
 import pathlib
+import requests
+import itertools
 
 # Optional instrument libraries: if one isn't installed on this computer, everything
 # else still loads and only the functions that need it fail when called
@@ -1645,6 +1647,183 @@ def ReadPressureVGC501(Ser):
         ) from e
 #%% NOt yet Implemented Functions
 
+
+#%% Langmuir Probe (Impedans Box Server Control)
+# The Impedans Langmuir software runs a small web server (File -> Server in their program).
+# Scan settings (voltage range, averaging, time resolution) are set in their software:
+# these functions can only start a scan and read back the results.
+LangmuirURL = "http://192.168.10.202:8000"   # IP and port shown in the Impedans Server dialog
+
+def ConnectToLangmuir(URL=LangmuirURL):
+    """Check that the Impedans server is reachable. Returns the probe's serial number."""
+    try:
+        r = requests.get(f"{URL}/info", timeout=5)
+        r.raise_for_status()
+    except requests.exceptions.RequestException as e:
+        raise ConnectionError(
+            f"Could not reach the Langmuir server at {URL}. Is the Impedans software open "
+            f"with File -> Server turned on, and are the IP and port right?") from e
+    Serial = r.json().get('serial_number')
+    print(f'Connected to Langmuir probe, serial number {Serial}')
+    return Serial
+
+def ParseLangmuirData(d):
+    """One scan from the server -> dict with stripped key names, Voltage/Current as
+    numpy arrays and the analysis results (sent as text) as floats."""
+    out = {}
+    for k, v in d.items():
+        k = k.strip()
+        if isinstance(v, list):
+            out[k] = np.asarray(v, float)
+        else:
+            try: out[k] = float(v)
+            except (TypeError, ValueError): out[k] = v
+    return out
+
+def _LangmuirFirstCurrent(r):
+    """The Current list of the first scan in a /data reply, or None if there is none."""
+    try:
+        return r["data"][0][0]["Current"]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None):
+    """Start one scan with the settings selected in the Impedans software, wait for it
+    to finish and return (scan, V, I) for the first position and time point.
+    scan is the ParseLangmuirData dict (Vp, Ne, EEPF_kTe, ...).
+    OnWait(): called about every 0.25 s while the scan runs. It may raise to stop
+    waiting (the GUI uses it for Stop, RF off and the reflected-power check)."""
+    # Remember the current curve, so a new scan can be told apart from the old one
+    OldCurrent = _LangmuirFirstCurrent(requests.get(f"{URL}/data", timeout=10).json())
+
+    requests.post(URL + "/", data={"scan": "true"}, timeout=5).raise_for_status()   # start scan
+    Start = time.time()
+    SawRunning = False
+    while True:                                                   # wait for it to finish
+        time.sleep(0.25)
+        if OnWait is not None:
+            OnWait()
+        r = requests.get(f"{URL}/data", timeout=10).json()
+        Running = str(r.get("scan_running")).strip().lower() == "true"
+        SawRunning = SawRunning or Running
+        # Done once it has stopped running AND this is a new scan: without the second
+        # check, a scan that hasn't started yet would hand back the previous scan's data
+        if not Running and (SawRunning or _LangmuirFirstCurrent(r) != OldCurrent):
+            break
+        Waited = time.time() - Start
+        if not SawRunning and Waited > StartWait:
+            raise TimeoutError(f"Langmuir scan did not start within {StartWait} s")
+        if Waited > MaxWait:
+            raise TimeoutError(f"Langmuir scan still running after {MaxWait} s")
+
+    try:
+        scan = ParseLangmuirData(r["data"][0][0])
+    except (KeyError, IndexError, TypeError) as e:
+        raise ValueError(f"Langmuir server returned no scan data: {str(r)[:200]}") from e
+    V, I = scan.get("Voltage"), scan.get("Current")
+    print(f"Vp = {scan.get('Vp')}  Ne = {scan.get('Ne')}  kTe = {scan.get('EEPF_kTe')}")
+    return scan, V, I
+
+def LangmuirValuesOK(scan, Keys=('Vp', 'Ne', 'EEPF_kTe')):
+    """True if the analysis values exist and are physical: finite numbers, and every
+    one except Vp above 0 (a failed analysis seems to come back as 0)."""
+    for k in Keys:
+        v = scan.get(k)
+        if not isinstance(v, float) or not np.isfinite(v):
+            return False
+        if k != 'Vp' and v <= 0:
+            return False
+    return True
+
+def _RelativeSpread(Values):
+    """(max - min) / |mean|: 0.15 means the values all lie within 15% of each other."""
+    Values = np.asarray(Values, float)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return (Values.max() - Values.min()) / abs(Values.mean())
+
+def ScanAndCheckLangmuirData(URL=LangmuirURL, MaxScans=10, NumAgree=3, Tolerance=0.15,
+                             Keys=('Vp', 'Ne', 'EEPF_kTe'), OnWait=None):
+    """Scan until NumAgree scans agree with each other, because a scan is sometimes too
+    messy for the analysis and has to be retaken.
+
+    A scan counts only if LangmuirValuesOK passes. A set of scans agrees when, for every
+    quantity in Keys, (max - min) / mean <= Tolerance. The scans in a set don't have to
+    be back to back: any NumAgree of the good scans so far can make a set.
+
+    Returns (Scans, Means): the agreeing scans (ParseLangmuirData dicts, each with its
+    own Voltage and Current) and a dict of their mean values, which also holds the
+    averaged I-V curve as 'Voltage'/'Current' when all scans share one voltage grid.
+    If no set agrees within MaxScans scans it warns and returns (AllScans, None): every
+    scan it took, so the raw curves can still be saved for your own analysis.
+    OnWait: passed on to ScanLangmuir."""
+    AllScans = []                               # every scan taken
+    Good = []                                   # scans whose values exist and are physical
+    for n in range(MaxScans):
+        scan, V, I = ScanLangmuir(URL, OnWait=OnWait)
+        AllScans.append(scan)
+        if not LangmuirValuesOK(scan, Keys):
+            print(f'Scan {n+1}/{MaxScans}: analysis values missing or unphysical, retaking')
+            continue
+        Good.append(scan)
+
+        # Only sets that include the newest scan can be new; keep the tightest one
+        Best = None
+        for Others in itertools.combinations(Good[:-1], NumAgree - 1):
+            Set = list(Others) + [scan]
+            Worst = max(_RelativeSpread([s[k] for s in Set]) for k in Keys)
+            if Worst <= Tolerance and (Best is None or Worst < Best[0]):
+                Best = (Worst, Set)
+
+        if Best is None:
+            print(f'Scan {n+1}/{MaxScans}: {len(Good)} good scans, no {NumAgree} agree yet')
+            continue
+
+        Worst, Set = Best
+        Means = {k: float(np.mean([s[k] for s in Set])) for k in Keys}
+        Volts = [s.get('Voltage') for s in Set]
+        if all(v is not None and v.shape == Volts[0].shape and np.allclose(v, Volts[0])
+               for v in Volts):
+            Means['Voltage'] = Volts[0]
+            Means['Current'] = np.mean([s['Current'] for s in Set], axis=0)
+        print(f'{NumAgree} scans agree within {Worst*100:.1f}% after {n+1} scans: '
+              + ', '.join(f'{k} = {v:.4g}' for k, v in Means.items() if k in Keys))
+        return Set, Means
+
+    print(f'WARNING: no {NumAgree} Langmuir scans agreed within {Tolerance*100:.0f}% '
+          f'in {MaxScans} scans ({len(Good)} had usable values)')
+    return AllScans, None
+
+def LangmuirSummary(Scans, Means):
+    """What is saved from ScanAndCheckLangmuirData's (Scans, Means), the same in RunExperiment.py
+    and the GUI. Returns (Values, Curves):
+    Values  the columns for the data row: Langmuir_Agreed, then the mean Vp, Vf, Ne and Te of
+            the agreeing scans (Te is the Impedans EEPF_kTe), NaN when none agreed
+    Curves  DataFrame of the I-V curves for the file the row points to: Voltage_V, Current_Mean,
+            Current_Scan1, ... (the scans that agreed; one Voltage column when they share one
+            voltage grid), otherwise Voltage_Scan1_V, Current_Scan1, ... for every scan
+    Scans None (the scans failed): NaN values and an empty DataFrame."""
+    Values = {'Langmuir_Agreed': Means is not None, 'Langmuir_Vp_V': np.nan, 'Langmuir_Vf_V': np.nan,
+              'Langmuir_Ne': np.nan, 'Langmuir_Te_eV': np.nan}
+    Scans = Scans or []
+    if Means is not None:
+        def Mean(Key):   # mean over the agreeing scans, NaN if a scan has no number for it
+            V = [s.get(Key) for s in Scans]
+            return float(np.mean(V)) if all(isinstance(v, float) for v in V) else np.nan
+        Values.update({'Langmuir_Vp_V': Mean('Vp'), 'Langmuir_Vf_V': Mean('Vf'),
+                       'Langmuir_Ne': Mean('Ne'), 'Langmuir_Te_eV': Mean('EEPF_kTe')})
+    if Means is not None and 'Voltage' in Means:
+        Columns = {'Voltage_V': Means['Voltage'], 'Current_Mean': Means['Current']}
+        Columns.update({f'Current_Scan{n}': s['Current'] for n, s in enumerate(Scans, 1)})
+    else:
+        Columns = {}
+        for n, s in enumerate(Scans, 1):
+            Columns[f'Voltage_Scan{n}_V'] = s.get('Voltage')
+            Columns[f'Current_Scan{n}'] = s.get('Current')
+    Curves = pd.DataFrame({Name: pd.Series(V, dtype=float) for Name, V in Columns.items()})
+    return Values, Curves
+
+
+    
 # Hairpin Probe Measurments
 
 
