@@ -1652,7 +1652,7 @@ def ReadPressureVGC501(Ser):
 # The Impedans Langmuir software runs a small web server (File -> Server in their program).
 # Scan settings (voltage range, averaging, time resolution) are set in their software:
 # these functions can only start a scan and read back the results.
-LangmuirURL = "http://192.168.10.202:8000"   # IP and port shown in the Impedans Server dialog
+LangmuirURL = "http://152.1.150.56:8000"   # IP and port shown in the Impedans Server dialog
 
 def ConnectToLangmuir(URL=LangmuirURL):
     """Check that the Impedans server is reachable. Returns the probe's serial number."""
