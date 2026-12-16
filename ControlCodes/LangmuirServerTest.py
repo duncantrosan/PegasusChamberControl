@@ -1,0 +1,140 @@
+# -*- coding: utf-8 -*-
+"""
+LangmuirServerTest.py: does the Impedans software stay open through several scans started over its server?
+
+The GUI starts Langmuir scans one after another through the Impedans server (File -> Server in the
+Impedans software). If the software closes partway, run this to see where: it starts Scans scans in a
+row and prints, with the time, every request it sends, how long the software took to answer and what it
+said. No request is cut off from this end: it waits as long as each answer takes.
+
+Before running it:
+  - the Impedans software open, the probe connected and File -> Server turned on
+  - ChamberControlGUI closed (it asks the server every 10 s, and only this should talk to it)
+  - no plasma is needed: the scans only have to run, not be good
+
+Run it in Spyder, or from the main folder:  python ControlCodes\\LangmuirServerTest.py
+Then send the whole printout.
+"""
+
+import pathlib
+import sys
+import threading
+import time
+
+import requests
+
+# Main directory = the folder above ControlCodes, so ControlFunctions can be imported from anywhere
+MainFolder = pathlib.Path(__file__).resolve().parents[1]
+if str(MainFolder) not in sys.path:
+    sys.path.insert(0, str(MainFolder))
+
+import ControlFunctions as ConF
+
+#%% Settings
+URL = ConF.LangmuirURL      # set in ControlFunctions.py
+Scans = 3                   # scans to start, one after another
+AskWhileScanning = True     # True: ask every PollPeriod s whether the scan has finished, as the GUI does.
+                            # False: ask nothing for ScanSeconds after starting a scan, to see whether the
+                            # questions during a scan are what upsets the software
+PollPeriod = 1.0            # s between questions while a scan runs (AskWhileScanning = True)
+ScanSeconds = 20            # s to ask nothing after starting a scan (AskWhileScanning = False): longer than a scan
+SettleTime = 2.0            # s to wait after the scan finishes before reading it
+GapSeconds = 5.0            # s between reading one scan and starting the next
+MaxAnswerWait = 120         # s to wait for one answer before giving up on it (the request is left open)
+
+#%% Test
+T0 = time.time()
+
+def Say(Text):
+    print(f'[{time.time() - T0:7.2f} s] {Text}', flush=True)
+
+def Ask(Method, Path, **Args):
+    """Send one request and wait for the answer, saying so every 10 s while there is none.
+    Returns (reply, seconds it took). Raises if it fails or no answer comes within MaxAnswerWait s."""
+    Result = {}
+    def Send():
+        try:   # 5 s to connect, no limit on the answer
+            Result['Reply'] = requests.request(Method, URL + Path, timeout=(5, None), **Args)
+        except Exception as e:
+            Result['Error'] = e
+    Name = f"{Method} {Path}" + (f" {Args['data']}" if 'data' in Args else '')
+    Start = time.time()
+    Thread = threading.Thread(target=Send, daemon=True)
+    Thread.start()
+    while True:
+        Thread.join(10)
+        Took = time.time() - Start
+        if not Thread.is_alive():
+            break
+        Say(f'{Name}: still no answer after {Took:.0f} s')
+        if Took > MaxAnswerWait:
+            raise TimeoutError(f'{Name}: no answer after {MaxAnswerWait} s')
+    if 'Error' in Result:
+        Say(f'{Name}: FAILED after {Took:.2f} s: {Result["Error"]}')
+        raise Result['Error']
+    return Result['Reply'], Took
+
+def Describe(Reply):
+    """(running, first Current list, text) from a /data reply."""
+    D = Reply.json()
+    Running = str(D.get('scan_running')).strip().lower() == 'true'
+    try:
+        Scan = D['data'][0][0]
+    except (KeyError, IndexError, TypeError):
+        return Running, None, f'scan_running {D.get("scan_running")!r}, no scan data'
+    Values = {k.strip(): v for k, v in Scan.items() if not isinstance(v, list)}
+    return Running, Scan.get('Current'), (
+        f'scan_running {D.get("scan_running")!r}, {len(D["data"])} position(s) x {len(D["data"][0])} time(s), '
+        f'{len(Scan.get("Voltage") or [])} points, Vp {Values.get("Vp")}, Ne {Values.get("Ne")}, '
+        f'kTe {Values.get("EEPF_kTe")}')
+
+def GetData(Label=''):
+    Reply, Took = Ask('GET', '/data')
+    Running, Current, Text = Describe(Reply)
+    Say(f'GET /data{Label}: answered in {Took:.2f} s: {Text}')
+    return Running, Current
+
+def Run():
+    Say(f'Impedans server at {URL}: {Scans} scans, '
+        + (f'asking every {PollPeriod:g} s while a scan runs' if AskWhileScanning
+           else f'asking nothing for {ScanSeconds:g} s after starting a scan'))
+    Reply, Took = Ask('GET', '/info')
+    Say(f'GET /info: answered in {Took:.2f} s: {Reply.text[:200]}')
+    _, Current = GetData(' (the last scan)')
+    for n in range(1, Scans + 1):
+        Say(f'---------- scan {n} of {Scans} ----------')
+        Reply, Took = Ask('POST', '/', data={'scan': 'true'})
+        Say(f'POST / (start a scan): answered in {Took:.2f} s: HTTP {Reply.status_code}, reply {Reply.text[:200]!r}')
+        Started = time.time()
+        if AskWhileScanning:
+            SawRunning = False
+            while True:
+                time.sleep(PollPeriod)
+                Running, NewCurrent = GetData()
+                SawRunning = SawRunning or Running
+                if not Running and (SawRunning or NewCurrent != Current):
+                    break
+                if time.time() - Started > 300:
+                    raise TimeoutError('the scan had not finished after 300 s')
+            Say(f'The scan finished about {time.time() - Started:.1f} s after the start request was answered')
+        else:
+            Say(f'Asking nothing for {ScanSeconds:g} s')
+            time.sleep(ScanSeconds)
+        Say(f'Waiting {SettleTime:g} s for the analysis')
+        time.sleep(SettleTime)
+        _, Current = GetData(' (the finished scan)')
+        if n < Scans:
+            Say(f'Waiting {GapSeconds:g} s before the next scan')
+            time.sleep(GapSeconds)
+    Say(f'All {Scans} scans ran, and the Impedans software still answers.')
+
+try:
+    Run()
+except Exception as e:
+    Say(f'STOPPED: {type(e).__name__}: {e}')
+    time.sleep(2)
+    try:
+        requests.get(URL + '/info', timeout=(5, 10))
+        Say('The server still answers /info.')
+    except Exception:
+        Say('The server no longer answers: the Impedans software (or its server) has closed.')
