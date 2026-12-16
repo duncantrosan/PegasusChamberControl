@@ -98,7 +98,7 @@ IntegrationTimeStep_us = 5000      # so fewer steps = a shorter wait at the star
 
 # Langmuir probe (Impedans, when 'Langmuir' is in Diagnostics). The scan settings (voltage range,
 # averaging) are whatever is selected in the Impedans software, and File -> Server must be on there
-LangmuirURL = 'http://192.168.10.202:8000'   # 'http://<IP address>:<port>' shown in the Impedans Server dialog
+LangmuirURL = ConF.LangmuirURL     # the IP address and port: set LangmuirURL in ControlFunctions.py (the GUI uses it too)
 LangmuirScansToAgree = 3           # scans whose Vp, Ne and Te must agree with each other
 LangmuirTolerance = 0.15           # how close: 0.15 = all within 15 % of each other
 LangmuirMaxScans = 10              # scans before giving up: the row then gets NaN, the curves are still saved

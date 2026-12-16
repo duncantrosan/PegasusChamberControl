@@ -204,8 +204,9 @@ MAX_EXPERIMENT_SWEEPS = 2000   # more sweeps than this is almost certainly a typ
 # RunExperiment.py are the defaults of its window; these only for settings the script doesn't give
 DIAGNOSTICS_FALLBACK = {**EXPERIMENT_FALLBACK, 'Frequencies': [2450, 2400, 2350], 'NData': 3, 'RFSettleTime': 0.5,
                 'SparkFrequency': 2286, 'SparkPower': 100, 'MaxReflectedPower': 100,
-                # Langmuir probe (Impedans software's server): the same settings as RunExperiment.py
-                'LangmuirURL': ConF.LangmuirURL, 'LangmuirScansToAgree': 3, 'LangmuirTolerance': 0.15,
+                # Langmuir probe (Impedans software's server): the same settings as RunExperiment.py (its address is
+                # LangmuirURL in ControlFunctions.py, for the GUI and the script both)
+                'LangmuirScansToAgree': 3, 'LangmuirTolerance': 0.15,
                 'LangmuirMaxScans': 10}
 LANGMUIR_SCAN_SECONDS = 5     # s one Langmuir scan takes, the starting value of its box (only for the
                               # time estimates: it depends on the scan settings in the Impedans software)
@@ -1362,8 +1363,9 @@ class Hardware(threading.Thread):
         self.SpecCheckTime = SPEC_CHECK_TIME_US   # integration time sent to see that the spectrometer answers
         self.NextSpecCheck = 0      # monotonic time of the next spectrometer check
         # Langmuir probe: the Impedans software's server (a network address, not a port). Rescan asks it at
-        # LangmuirURL (LangmuirURL in RunExperiment.py to start with; Connect in the added diagnostics window changes it)
-        self.LangmuirURL = ScriptDefaults(EXPERIMENT_SCRIPT, {'LangmuirURL': ConF.LangmuirURL})['LangmuirURL']
+        # LangmuirURL (LangmuirURL in ControlFunctions.py to start with; Connect in the added diagnostics window changes
+        # it until the GUI is closed)
+        self.LangmuirURL = ConF.LangmuirURL
         self.LangmuirOK = False     # it answered at the last Rescan / Connect
         self.NextLangmuirCheck = 0  # monotonic time of the next check that it still answers
         self.LangmuirCheck = None   # (thread, result) of the check under way (AskLangmuir)
@@ -3245,8 +3247,8 @@ class ExperimentWindow(QtWidgets.QDialog):
             if Key == 'Langmuir':   # its server address, and Connect to ask it
                 self.LangmuirAddress = QtWidgets.QLineEdit(Devices.get('LangmuirURL') or ConF.LangmuirURL)
                 self.LangmuirAddress.setToolTip('http://<IP address>:<port>, as the Server dialog of the Impedans '
-                                                'software (File -> Server) shows them. LangmuirURL in RunExperiment.py '
-                                                'to start with')
+                                                'software (File -> Server) shows them. LangmuirURL in ControlFunctions.py '
+                                                'to start with: Connect uses this one until the GUI is closed')
                 self.LangmuirAddress.textChanged.connect(lambda: self.LangmuirAddressInfo.setText(''))
                 self.LangmuirConnectButton = QtWidgets.QPushButton('Connect', clicked=self.ConnectLangmuir)
                 self.LangmuirConnectButton.setAutoDefault(False)
