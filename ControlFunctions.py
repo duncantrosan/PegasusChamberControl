@@ -1658,8 +1658,10 @@ LangmuirPollPeriod = 1.0   # s between asking the server whether a scan has fini
 LangmuirSettleTime = 2.0   # s to wait after a scan stops running before reading it and before starting the next one:
                            # the Impedans software analyses and plots the scan then. (Raising this and the poll
                            # period to 4 and 2 s did not stop the software closing on the second scan)
-LangmuirReplyWait = 60     # s to wait for the server to answer one request during scans before giving up. The
-                           # request is never cut off from this end, even then (_AskLangmuir)
+LangmuirReplyWait = 60     # s to wait for the server to answer one request during scans before giving up (the request
+                           # to start a scan waits up to the scan's MaxWait instead). Never cut off (_AskLangmuir)
+LangmuirRetryWaits = [1, 2, 4, 8, 15]   # s to wait before each new try when the Impedans software drops a request
+                                        # to start a scan: 1 s before the 2nd try, 2 s before the 3rd, ... (ScanLangmuir)
 
 def _LangmuirWhy(e):
     """A short reason for a failed request to the Impedans server."""
@@ -1667,7 +1669,7 @@ def _LangmuirWhy(e):
     if 'refused' in Text or '10061' in Text:
         return 'connection refused: the Impedans software or its server is not running'
     if any(Word in Text for Word in ('aborted', 'RemoteDisconnected', 'reset', '10054')):
-        return 'it closed the connection without answering: has the Impedans software closed?'
+        return 'it dropped the request: closed the connection without answering'
     if isinstance(e, requests.exceptions.ConnectTimeout):
         return 'no answer to connecting: is the address right and the PC on the network?'
     return f'{type(e).__name__}: {Text[:200]}'
@@ -1678,8 +1680,8 @@ def _AskLangmuir(Method, URL, Path, What, OnWait=None, ReplyWait=LangmuirReplyWa
     What says what it was for, in the error messages.
     The request runs in a thread of its own while this waits, calling OnWait about every 0.25 s, and it is
     never cut off from this end: after ReplyWait s this raises TimeoutError but leaves the request to finish
-    by itself. With a 5 s limit the request to start the second scan went unanswered and then the software
-    was gone: closing a connection it is still answering may be what makes it close. Impedans's own example
+    by itself. The Impedans software answers the request to start a scan only once the scan has finished
+    (about 6.5 s), and when the old 5 s limit hung up on it the software closed. Impedans's own example
     waits as long as the answer takes.
     """
     Result = {}
@@ -1743,10 +1745,14 @@ def _LangmuirFirstCurrent(r):
         return None
 
 def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None,
-                 PollPeriod=LangmuirPollPeriod, SettleTime=LangmuirSettleTime):
+                 PollPeriod=LangmuirPollPeriod, SettleTime=LangmuirSettleTime, RetryWaits=LangmuirRetryWaits):
     """Start one scan with the settings selected in the Impedans software, wait for it
     to finish and return (scan, V, I) for the first position and time point.
     scan is the ParseLangmuirData dict (Vp, Ne, EEPF_kTe, ...).
+    The software answers the request to start a scan only once the scan has finished,
+    and it sometimes drops that request at once without starting a scan (but stays
+    open). Then, unless a scan started anyway, it tries again after RetryWaits[0] s,
+    then RetryWaits[1] s, ... (len(RetryWaits) + 1 tries in all).
     It asks whether the scan has finished every PollPeriod s. Once it has, it waits
     SettleTime s for the Impedans software to analyse it before reading the results
     (and so before any next scan starts).
@@ -1766,7 +1772,23 @@ def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None,
     # Remember the current curve, so a new scan can be told apart from the old one
     OldCurrent = _LangmuirFirstCurrent(Ask('GET', '/data', 'the request for the last scan').json())
 
-    Ask('POST', '/', 'the request to start a scan', data={"scan": "true"})   # start scan
+    # Start the scan, trying again while the software drops the request (see above)
+    ScanWait = max(MaxWait, LangmuirReplyWait)   # these answers can wait for a whole scan
+    for Try in range(len(RetryWaits) + 1):
+        try:
+            Ask('POST', '/', 'the request to start a scan', ReplyWait=ScanWait, data={"scan": "true"})
+            break
+        except ConnectionError as e:   # dropped. A server that has gone fails the question below too
+            r = Ask('GET', '/data', 'the question whether a scan started anyway', ReplyWait=ScanWait).json()
+            if (str(r.get("scan_running")).strip().lower() == "true"
+                    or _LangmuirFirstCurrent(r) != OldCurrent):
+                break                  # it did: wait for that one
+            if Try == len(RetryWaits):
+                raise ConnectionError(f'{e}, {Try + 1} times (it still answered the questions in between)') from e
+            print(f'Langmuir: the request to start a scan was dropped, trying again in {RetryWaits[Try]:g} s')
+            Wait(RetryWaits[Try])
+    if Try:
+        print(f'Langmuir: the scan started on try {Try + 1}')
     Start = time.time()
     SawRunning = False
     while True:                                                   # wait for it to finish
