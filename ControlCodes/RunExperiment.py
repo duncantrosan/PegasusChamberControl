@@ -119,8 +119,9 @@ CurveFile = ConF.ARGON_CURVE_FILE
 # Spectra folder. The rows keep each spectrum's path from the main folder.
 ExperimentName = 'OES_Experiment'  # name of the folder: letters, numbers, - and _
 AddDateToFolderName = True         # False: DataFiles/<ExperimentName> (stops if it already has data, nothing is overwritten)
-# To add rows to an earlier run instead, give its file, e.g.
-# MainFolder / 'DataFiles' / 'OES_Experiment_20261210_140000' / 'ExperimentData.csv'
+# To add rows to an earlier run's file (or MainFolder / 'MasterDataFrame.csv') instead, give it, e.g.
+# MainFolder / 'DataFiles' / 'OES_Experiment_20261210_140000' / 'ExperimentData.csv'.
+# The run's spectra, Langmuir curves and Notes.txt still go in its own DataFiles/<ExperimentName>_<date>_<time>
 DataFrameToAppend = None
 Notes = ''                         # what is in the chamber etc. Saved in Notes.txt next to the data
 
@@ -422,14 +423,15 @@ def ShutDown():
 
 #%% Output files
 RunStart = time.strftime('%Y%m%d_%H%M%S')
+FolderName = f'{ExperimentName}_{RunStart}' if AddDateToFolderName else ExperimentName
+OutputFolder = DATA_FILES_FOLDER / FolderName              # this run's files, appending or not: the rows point to
+                                                            # them from the main folder (FromMainFolder)
 if DataFrameToAppend is None:
-    FolderName = f'{ExperimentName}_{RunStart}' if AddDateToFolderName else ExperimentName
-    OutputFile = DATA_FILES_FOLDER / FolderName / 'ExperimentData.csv'
+    OutputFile = OutputFolder / 'ExperimentData.csv'
     Data = []                                               # one dict per row
 else:
     OutputFile = pathlib.Path(DataFrameToAppend)
     Data = pd.read_csv(OutputFile).to_dict('records')       # earlier rows first, new rows go after them
-OutputFolder = OutputFile.parent
 SpectraFolder = OutputFolder / 'Spectra'                    # one CSV per spectrum
 BackgroundFile = SpectraFolder / f'Background_{RunStart}.csv'   # plasma off, one column per integration time
 LangmuirFolder = OutputFolder / 'Langmuir'                  # one CSV of I-V curves per row

@@ -852,9 +852,9 @@ class ExperimentJob:
       4. the RF frequency sweep at this power (a SweepJob): one CSV per sweep in Sweeps/, every
          read also in ExperimentData.csv. One row per read: every input first, then the time,
          the chamber readings and the PA's (ArrangeRow).
-    With AppendTo (an earlier run's ExperimentData.csv) the rows already in it are kept and this
-    run's rows go after them in the same file, its sweeps numbered on from the last one there
-    (in the Sweep column and the sweep file names, so no sweep file is replaced).
+    With AppendTo (an earlier run's ExperimentData.csv, or MasterDataFrame.csv) the rows already in it
+    are kept and this run's rows go after them in the same file, its sweeps numbered on from the last
+    one there (in the Sweep column and the sweep file names). Its files still go in its own Folder.
     With Spectrometer, after the STAT reads of every frequency an Ocean Optics spectrum is taken
     (TakeSpectrum, as MeasureSpectrum in RunExperiment.py) and saved in Spectra/; the rows of that
     frequency get its path from the main folder. The background is taken at the end, once RF is
@@ -874,13 +874,15 @@ class ExperimentJob:
         self.Conditions = ExperimentConditions(self.P)
         self.Estimate = sum(map(sum, ExperimentTimes(self.P, self.Conditions, StartPressure)))
         self.Total = len(self.Conditions) * len(self.P['Frequencies']) * self.P['ReadsPerStep']
+        # Every run saves its files (sweeps, spectra, Langmuir curves, Notes.txt) in its own folder: the one picked, or
+        # a new DataFrames/<FOLDER_PREFIX>_<date>_<time> (timestamped so runs never overwrite). The rows point to them
+        # from the main folder (FromMainFolder). Appending only changes which CSV the rows go in
+        self.Folder = (pathlib.Path(self.P['Folder']) if self.P.get('Folder') else
+                       DefaultDataFolder() / time.strftime(f'{self.FOLDER_PREFIX}_%Y%m%d_%H%M%S'))
         if self.P.get('AppendTo'):   # read now, so rows saved since it was picked are kept too
             self.OutputFile = pathlib.Path(self.P['AppendTo'])
             self.Previous, LastSweep = ExistingExperimentData(self.OutputFile)   # ValueError: not started
-            self.Folder = self.OutputFile.parent
         else:
-            self.Folder = (pathlib.Path(self.P['Folder']) if self.P.get('Folder') else   # timestamped so runs never overwrite
-                           DefaultDataFolder() / time.strftime(f'{self.FOLDER_PREFIX}_%Y%m%d_%H%M%S'))
             self.OutputFile = self.Folder / 'ExperimentData.csv'
             self.Previous, LastSweep = None, 0
         self.FirstSweep = LastSweep + 1     # the number this run's first sweep gets
@@ -1254,7 +1256,7 @@ class ExperimentJob:
             Parts.append('No data saved' + (f' ({self.OutputFile.name} is as it was)' if self.Previous is not None else ''))
         elif self.Previous is not None:
             Parts.append(f'{Reads} ({self.Index} of {len(self.Conditions)} sweeps complete, from Sweep {self.FirstSweep}) '
-                         f'added to {self.OutputFile} after its {len(self.Previous)} earlier reads')
+                         f'added to {self.OutputFile} after its {len(self.Previous)} earlier reads, files in {self.Folder}')
         else:
             Parts.append(f'{Reads} ({self.Index} of {len(self.Conditions)} sweeps complete) saved in {self.Folder}')
         if self.SpectrumFiles:
@@ -3801,8 +3803,8 @@ class ExperimentWindow(QtWidgets.QDialog):
         return self.Append.isChecked() and self.AppendFile is not None
 
     def SaveFolder(self):
-        """The folder the run saves in: the appended file's folder, the one picked, or None for a new one."""
-        return self.AppendFile.parent if self.Appending() else self.Folder
+        """The folder the run saves its files in, appending or not: the one picked, or None for a new one."""
+        return self.Folder
 
     def FolderText(self):
         """The folder it saves in, for the labels. It may wrap after any \\ (a zero-width space there), so a long
@@ -3981,8 +3983,8 @@ class ExperimentWindow(QtWidgets.QDialog):
                      + (', gas off and the valve opened (in steps).' if P['EndSafe'] else '; gas and valve left as they are.'))
         if P['AppendTo'] is not None:
             Lines.append(f"Adds to {P['AppendTo']}: its {P['FirstSweep'] - 1} earlier sweeps are kept and this run is "
-                         f"Sweep {P['FirstSweep']}-{P['FirstSweep'] + N - 1}, sweep files in "
-                         f"{P['AppendTo'].parent / 'Sweeps'}.")
+                         f"Sweep {P['FirstSweep']}-{P['FirstSweep'] + N - 1}, its sweep files, spectra and Langmuir "
+                         f"curves in {self.FolderText()}.")
         else:
             Lines.append(f'Saves in {self.FolderText()}')
             if self.Folder is not None and (self.Folder / 'ExperimentData.csv').exists():
@@ -4112,9 +4114,7 @@ class ExperimentWindow(QtWidgets.QDialog):
             self.Spins[Key].setEnabled(not self.NoSpark.isChecked())
         if self.Spins['SparkPower'].maximum() != M.Devices['PAMaxPower']:   # 500 W only for the 500 W model
             self.Spins['SparkPower'].setMaximum(M.Devices['PAMaxPower'])
-        Appending = self.Appending()   # the appended file's folder is where it saves
-        self.BrowseButton.setEnabled(not Appending)
-        self.DefaultFolderButton.setEnabled(self.Folder is not None and not Appending)
+        self.DefaultFolderButton.setEnabled(self.Folder is not None)
 
 
 class DiagnosticsWindow(ExperimentWindow):
