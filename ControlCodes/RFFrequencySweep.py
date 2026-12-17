@@ -16,9 +16,11 @@ and pressure by hand before starting.
    straight away.
 2. Sets the sweep power, then steps the frequency from StartFrequency to
    StopFrequency. At each step it waits DwellTime, reads STAT ReadsPerStep
-   times and saves one row per read: forward and reverse power, the reflection
-   coefficient Gamma = sqrt(P_rev / P_fwd) and THERM3 first, then every other
-   number STAT reports (temperatures, voltages, ...).
+   times and saves one row per read: the RunID (RFSweep_<date>_<time>, the same
+   in every row of the sweep, so sweeps can be told apart once files are
+   combined), forward and reverse power, the reflection coefficient
+   Gamma = sqrt(P_rev / P_fwd) and THERM3 first, then every other number STAT
+   reports (temperatures, voltages, ...).
 3. Turns RF off (and closes the PA port if this script opened it) at the end,
    on an error, or on Ctrl+C.
 
@@ -51,7 +53,9 @@ MaxReflectedPower = 100  # W: above this RF is turned off and the sweep stops
 SparkFrequency = 2286    # MHz: RF is turned on here first to light the plasma (None: light it yourself first,
                          # the script then skips lighting the plasma and starts sweeping straight away)
 SparkPower = 10         # W forward power used to light the plasma
-OutputFile = ConF.DataFolder / time.strftime('output_RFSweep_%Y%m%d_%H%M%S.csv')  # timestamped so runs never overwrite
+RunStart = time.strftime('%Y%m%d_%H%M%S')
+RunID = f'RFSweep_{RunStart}'   # first column of every row: the same for the whole sweep, as in the GUI's sweep
+OutputFile = ConF.DataFolder / f'output_RFSweep_{RunStart}.csv'  # timestamped so runs never overwrite
 OutputFile.parent.mkdir(exist_ok=True)   # DataFrames isn't in git, so a fresh copy won't have it
 
 Frequencies = range(StartFrequency, StopFrequency + 1, StepFrequency)
@@ -128,6 +132,7 @@ try:
             Reverse = Stat.get('Reverse W', np.nan)
             Gamma = np.sqrt(Reverse / Forward) if Forward > 0 else np.nan   # |Gamma| = sqrt(P_rev / P_fwd)
             Data.append({
+                'RunID': RunID,
                 'Time': time.strftime('%Y-%m-%d %H:%M:%S'),
                 'Frequency_MHz': Freq,
                 'DeliveredPowerSetpoint_W': Power,
@@ -155,6 +160,6 @@ finally:
     finally:
         if not AlreadyConnected:
             PA.ClosePAs()
-        print(f'\nDone. {len(Data)} reads saved to {OutputFile}' if Data else '\nDone. No data saved.')
+        print(f'\nDone. {len(Data)} reads of run {RunID} saved to {OutputFile}' if Data else '\nDone. No data saved.')
         if SweepStart is not None:   # compare with the estimate to tune SecondsPerRead
             print(f'Sweep took {time.perf_counter() - SweepStart:.0f} s (estimate was {EstimatedTime:.0f} s)')

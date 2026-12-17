@@ -4,6 +4,8 @@ Experiment framework (the finished version of the pseudocode in ExperimentCode.p
 
 Steps the chamber through every flow, pressure, gas mix, power and frequency in
 the User Inputs, and at every setting saves one row per measurement with:
+    the run           RunID, <ExperimentName>_<date>_<time>: the same in every row of the run,
+                      so runs can be told apart once their files are combined or appended
     the settings      flow, pressure set point, gas mix, power, frequency, repeat
     always measured   each MFC's flow, butterfly pressure, valve position, and the
                       PA forward / reflected power and reflection coefficient
@@ -116,7 +118,8 @@ RFSettleTime = 0.5                 # s after changing power or frequency, before
 CurveFile = ConF.ARGON_CURVE_FILE
 
 # Output: DataFiles/<ExperimentName>_<date>_<time>/ExperimentData.csv in the main folder, spectra in its
-# Spectra folder. The rows keep each spectrum's path from the main folder.
+# Spectra folder. The rows keep each spectrum's path from the main folder. Every row of a run starts with
+# its RunID, <ExperimentName>_<date>_<time>: the same for the whole run, appended or not.
 ExperimentName = 'OES_Experiment'  # name of the folder: letters, numbers, - and _
 AddDateToFolderName = True         # False: DataFiles/<ExperimentName> (stops if it already has data, nothing is overwritten)
 # To add rows to an earlier run's file (or MainFolder / 'MasterDataFrame.csv') instead, give it, e.g.
@@ -310,12 +313,15 @@ def MeasureLangmuir(Row):
 
 
 def SaveData():
-    """Write every row to OutputFile. If the file is open in Excel the save fails:
+    """Write every row to OutputFile, RunID first. If the file is open in Excel the save fails:
     it warns and carries on, the rows stay in Data and the next save writes them all."""
     if not Data:
         return   # nothing measured yet: don't leave an empty file behind
+    Rows = pd.DataFrame(Data)
+    if 'RunID' in Rows.columns:   # first, also after appended-to rows from before RunIDs (theirs stay empty)
+        Rows = Rows[['RunID', *[Column for Column in Rows.columns if Column != 'RunID']]]
     try:
-        pd.DataFrame(Data).to_csv(OutputFile, index=False)
+        Rows.to_csv(OutputFile, index=False)
     except PermissionError:
         print(f'!!! Could not save {OutputFile.name}: close it in Excel. '
               'Nothing is lost, the next save writes every row. !!!')
@@ -327,7 +333,7 @@ def MeasureAndSave(Settings):
     Diagnostics. Saved straight away. Stops the experiment if the reflected power
     is above MaxReflectedPower.
     """
-    Row = {'Point': len(Data) + 1, 'Time': time.strftime('%Y-%m-%d %H:%M:%S'), 'Gas1': Gas1, 'Gas2': Gas2}
+    Row = {'RunID': RunID, 'Point': len(Data) + 1, 'Time': time.strftime('%Y-%m-%d %H:%M:%S'), 'Gas1': Gas1, 'Gas2': Gas2}
     Row.update(Settings)
 
     # Always measured
@@ -423,7 +429,8 @@ def ShutDown():
 
 #%% Output files
 RunStart = time.strftime('%Y%m%d_%H%M%S')
-FolderName = f'{ExperimentName}_{RunStart}' if AddDateToFolderName else ExperimentName
+RunID = f'{ExperimentName}_{RunStart}'                      # in every row of this run: tells the runs apart once combined
+FolderName = RunID if AddDateToFolderName else ExperimentName
 OutputFolder = DATA_FILES_FOLDER / FolderName              # this run's files, appending or not: the rows point to
                                                             # them from the main folder (FromMainFolder)
 if DataFrameToAppend is None:
@@ -437,7 +444,8 @@ BackgroundFile = SpectraFolder / f'Background_{RunStart}.csv'   # plasma off, on
 LangmuirFolder = OutputFolder / 'Langmuir'                  # one CSV of I-V curves per row
 OutputFolder.mkdir(parents=True, exist_ok=True)
 with open(OutputFolder / 'Notes.txt', 'a', encoding='utf-8') as File:   # 'a': each run adds its own section
-    File.write(f'Run started {RunStart}\nNotes: {Notes}\nDiagnostics: {Diagnostics}\n'
+    File.write(f'Run started {RunStart}\nRun ID: {RunID} (the RunID column of its rows)\nNotes: {Notes}\n'
+               f'Diagnostics: {Diagnostics}\n'
                f'Pressure curves: {CurveFile}\n')
     if 'Spectrometer' in Diagnostics:
         File.write(f'Spectrometer: {SpectraToAverage} spectra averaged, integration time '
@@ -449,7 +457,7 @@ with open(OutputFolder / 'Notes.txt', 'a', encoding='utf-8') as File:   # 'a': e
                    f'the mean of {LangmuirScansToAgree} scans agreeing within {LangmuirTolerance * 100:g} % '
                    f'(at most {LangmuirMaxScans} scans). I-V curves in {FromMainFolder(LangmuirFolder)}\n')
     File.write('\n')
-print(f'Saving to {OutputFile}')
+print(f'Run ID {RunID}, saving to {OutputFile}')
 
 
 #%% Connect, light the plasma and run the experiment
@@ -551,4 +559,5 @@ finally:
     # Runs at the end, on an error, or on Ctrl+C
     ShutDown()
     SaveData()   # once more, in case a save failed while the file was open in Excel
-    print(f'\nDone. {len(Data)} rows in {OutputFile}' if Data else '\nDone. No data saved.')
+    New = sum(Row.get('RunID') == RunID for Row in Data)   # this run's rows (Data also has the ones appended to)
+    print(f'\nDone. {New} rows of run {RunID} in {OutputFile}' if New else '\nDone. No data saved.')

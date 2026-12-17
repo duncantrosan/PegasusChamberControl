@@ -13,10 +13,16 @@ What it has shown so far: the request to start a scan is answered only once the 
 scan started anyway and, if not, tries again after RetryWaits[0] s, then RetryWaits[1] s, ... The
 printout says which try worked and how long after the last scan, to see whether retrying is enough.
 
+SettleCheck: how long after a scan does the Impedans software take to analyse it? ControlFunctions waits
+LangmuirSettleTime s (2 s) after every scan before reading Vp, Ne and Te. With SettleCheck = True this
+reads /data right after each scan and then every SettleCheckStep s, prints the values each time and says
+when they reached their final values. If that is always at the first read, LangmuirSettleTime can be
+made much shorter. For this the PLASMA HAS TO BE ON (with no plasma the values are all nan).
+
 Before running it:
   - the Impedans software open, the probe connected and File -> Server turned on
   - ChamberControlGUI closed (it asks the server every 10 s, and only this should talk to it)
-  - no plasma is needed: the scans only have to run, not be good
+  - no plasma is needed unless SettleCheck = True: then it is, so the analysis gives real values
 
 Run it in Spyder, or from the main folder:  python ControlCodes\\LangmuirServerTest.py
 Then send the whole printout.
@@ -47,7 +53,13 @@ AskWhileScanning = True     # True: ask every PollPeriod s whether the scan has 
 PollPeriod = 1.0            # s between questions while a scan runs (AskWhileScanning = True)
 ScanSeconds = 20            # s to ask nothing after starting a scan (AskWhileScanning = False): longer than a scan
 SettleTime = 2.0            # s to wait after the scan finishes before reading it
-GapSeconds = 5.0            # s between reading one scan and starting the next
+GapSeconds = 0.0            # s between reading one scan and starting the next (the GUI starts it right away)
+PollAfterAnswer = False     # False: once the start request is answered the scan has finished, so don't ask (as
+                            # the GUI now does). True: still ask whether it has finished, as the GUI used to
+SettleCheck = True          # True: find how long the analysis takes (see above; needs the plasma on).
+                            # False: wait SettleTime s, then read the scan once, as the GUI does
+SettleCheckSeconds = 3.0    # s after the scan to keep reading (SettleCheck = True)
+SettleCheckStep = 0.5       # s between those reads
 MaxAnswerWait = 120         # s to wait for one answer before giving up on it (the request is left open)
 
 #%% Test
@@ -105,6 +117,38 @@ def Describe(Reply):
         f'{len(Scan.get("Voltage") or [])} points, Vp {Values.get("Vp")}, Ne {Values.get("Ne")}, '
         f'kTe {Values.get("EEPF_kTe")}')
 
+def Analysis(Reply):
+    """The analysis values of the first scan in a /data reply, to see when they change."""
+    try:
+        Scan = Reply.json()['data'][0][0]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    Values = {k.strip(): v for k, v in Scan.items() if not isinstance(v, list)}
+    return tuple(str(Values.get(k)) for k in ('Vp', 'Vf', 'Ne', 'EEPF_kTe'))
+
+ReadyTimes = []   # per scan (SettleCheck): s after the scan ended at which the values were final
+
+def WatchAnalysis(Ended):
+    """SettleCheck: read /data right away and every SettleCheckStep s until SettleCheckSeconds s after the scan
+    ended (Ended), printing the values each time. Returns the last read's Current."""
+    Seen = []
+    while True:
+        Reply, Took = Ask('GET', '/data')
+        Since = time.time() - Ended
+        Running, Current, Text = Describe(Reply)
+        Say(f'GET /data, {Since:.2f} s after the scan ended: answered in {Took:.2f} s: {Text}')
+        Seen.append((Since, Analysis(Reply)))
+        if Since >= SettleCheckSeconds:
+            break
+        time.sleep(SettleCheckStep)
+    Final = Seen[-1][1]
+    Ready = next(t for t, v in Seen if v == Final)
+    ReadyTimes.append(Ready)
+    Changed = len({v for _, v in Seen}) > 1
+    Say(f'The values were final {Ready:.2f} s after the scan ended'
+        + (' (they changed in between)' if Changed else ' (the same at every read)'))
+    return Current
+
 def GetData(Label=''):
     Reply, Took = Ask('GET', '/data')
     Running, Current, Text = Describe(Reply)
@@ -151,7 +195,10 @@ def Run():
         Try, Answered = StartScan(Current, LastEnd)
         TriesNeeded.append(Try)
         Started = time.time()
-        if AskWhileScanning:
+        if Answered and not PollAfterAnswer:
+            LastEnd = time.time()
+            Say('The start request was answered, so the scan has finished')
+        elif AskWhileScanning:
             SawRunning = False
             while True:
                 time.sleep(PollPeriod)
@@ -168,10 +215,13 @@ def Run():
             Say(f'Asking nothing for {ScanSeconds:g} s')
             time.sleep(ScanSeconds)
             LastEnd = time.time()
-        Say(f'Waiting {SettleTime:g} s for the analysis')
-        time.sleep(SettleTime)
-        _, Current = GetData(' (the finished scan)')
-        if n < Scans:
+        if SettleCheck:
+            Current = WatchAnalysis(LastEnd)
+        else:
+            Say(f'Waiting {SettleTime:g} s for the analysis')
+            time.sleep(SettleTime)
+            _, Current = GetData(' (the finished scan)')
+        if n < Scans and GapSeconds > 0:
             Say(f'Waiting {GapSeconds:g} s before the next scan')
             time.sleep(GapSeconds)
     Say(f'All {Scans} scans ran, and the Impedans software still answers.')
@@ -188,3 +238,7 @@ except Exception as e:
         Say('The server no longer answers: the Impedans software (or its server) has closed.')
 if TriesNeeded:
     Say('Start requests each scan needed: ' + ', '.join(f'scan {n}: {t}' for n, t in enumerate(TriesNeeded, 1)))
+if ReadyTimes:
+    Say('Analysis values final after (s): ' + ', '.join(f'scan {n}: {t:.2f}' for n, t in enumerate(ReadyTimes, 1))
+        + f'. Longest {max(ReadyTimes):.2f} s: LangmuirSettleTime in ControlFunctions.py could be about that'
+        + ' plus 0.5 s')

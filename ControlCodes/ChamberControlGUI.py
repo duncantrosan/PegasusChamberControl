@@ -52,6 +52,10 @@ What it does
       in RunExperiment.py: scans until enough agree, the means in the row, the
       I-V curves in Langmuir/), as ticked. The data has the same columns as the
       frequency sweep experiment's.
+    - Every row an RF sweep or experiment saves starts with RunID, the same for
+      the whole run: RFSweep_<date>_<time>, RFSweepExperiment_<date>_<time> or
+      DiagnosticsExperiment_<date>_<time> of its start (an experiment's new
+      folder has that name too), so runs can be told apart once files are combined.
 
 It only uses functions that are already in ControlFunctions.py and
 InitializePa.py. One background thread owns all the serial ports, so a reading
@@ -208,10 +212,10 @@ DIAGNOSTICS_FALLBACK = {**EXPERIMENT_FALLBACK, 'Frequencies': [2450, 2400, 2350]
                 # LangmuirURL in ControlFunctions.py, for the GUI and the script both)
                 'LangmuirScansToAgree': 3, 'LangmuirTolerance': 0.15,
                 'LangmuirMaxScans': 10}
-LANGMUIR_SCAN_SECONDS = 5     # s one Langmuir scan takes, the starting value of its box (only for the
+LANGMUIR_SCAN_SECONDS = 2     # s one Langmuir scan takes, the starting value of its box (only for the
                               # time estimates: it depends on the scan settings in the Impedans software)
-LANGMUIR_SCAN_OVERHEAD = 1 + ConF.LangmuirSettleTime   # s each scan adds on top: starting it, reading the data
-                                                        # back, and the wait for the Impedans software's analysis
+LANGMUIR_SCAN_OVERHEAD = 0.5 + ConF.LangmuirSettleTime   # s each scan adds on top: starting it, reading the data
+                                                          # back, and the wait for the Impedans software's analysis
 
 FLOW_COLORS = ['#2f9e44', '#e8590c', '#7048e8', '#1098ad']
 GREEN, RED, GREY = '#2fb344', '#e03131', '#adb5bd'
@@ -495,9 +499,11 @@ class SweepJob:
     Name, Title, Window = 'the RF sweep', 'Sweep', 'sweep'   # for messages, and the window that hears about it
 
     def __init__(self, Settings, OutputFile=None, Frequencies=None, Arrange=None, OnRead=None, AfterStep=None,
-                 AfterRead=None):
+                 AfterRead=None, RunID=None):
         """
         OutputFile: the CSV picked with Browse..., or None for the timestamped name in DataFrames.
+        RunID: the first column of every row, the same for the whole run so runs can be told apart once
+        files are combined. An experiment gives its own; None (a sweep of its own): RFSweep_<date>_<time>.
         The experiments (ExperimentJob, DiagnosticsJob) run one of these at every condition, and also give
         Frequencies: a list, used instead of Start/Stop/StepFrequency
         Arrange(Hw, Row): the row to save instead of Row (the condition's inputs first, then the time,
@@ -514,8 +520,10 @@ class SweepJob:
         self.Frequencies = list(SweepFrequencies(self.S)) if Frequencies is None else list(Frequencies)
         self.Total = len(self.Frequencies) * self.S['ReadsPerStep']
         self.Estimate = SweepEstimate(len(self.Frequencies), self.S['ReadsPerStep'], self.S['DwellTime'])
+        Stamp = time.strftime('%Y%m%d_%H%M%S')
+        self.RunID = RunID or f'RFSweep_{Stamp}'   # an experiment gives its own, for every sweep it runs
         self.OutputFile = (pathlib.Path(OutputFile) if OutputFile is not None else   # timestamped so runs never overwrite
-                           DefaultDataFolder() / time.strftime('output_RFSweep_%Y%m%d_%H%M%S.csv'))
+                           DefaultDataFolder() / f'output_RFSweep_{Stamp}.csv')
         self.Arrange, self.OnRead, self.AfterStep, self.AfterRead = Arrange, OnRead, AfterStep, AfterRead
         self.Data = []
         self.LightPlasma = self.S['SparkFrequency'] is not None and self.S['SparkPower'] is not None
@@ -590,6 +598,7 @@ class SweepJob:
             Reverse = Stat.get('Reverse W', np.nan)
             Gamma = np.sqrt(Reverse / Forward) if Forward > 0 else np.nan   # |Gamma| = sqrt(P_rev / P_fwd)
             Row = {
+                'RunID': self.RunID,
                 'Time': time.strftime('%Y-%m-%d %H:%M:%S'),
                 'Frequency_MHz': Freq,
                 'DeliveredPowerSetpoint_W': S['Power'],
@@ -855,6 +864,8 @@ class ExperimentJob:
     With AppendTo (an earlier run's ExperimentData.csv, or MasterDataFrame.csv) the rows already in it
     are kept and this run's rows go after them in the same file, its sweeps numbered on from the last
     one there (in the Sweep column and the sweep file names). Its files still go in its own Folder.
+    Every row starts with RunID, <FOLDER_PREFIX>_<date>_<time> of the start (the new folder's name too):
+    the same in all of this run's rows, appended or not, so runs can be told apart once files are combined.
     With Spectrometer, after the STAT reads of every frequency an Ocean Optics spectrum is taken
     (TakeSpectrum, as MeasureSpectrum in RunExperiment.py) and saved in Spectra/; the rows of that
     frequency get its path from the main folder. The background is taken at the end, once RF is
@@ -874,11 +885,14 @@ class ExperimentJob:
         self.Conditions = ExperimentConditions(self.P)
         self.Estimate = sum(map(sum, ExperimentTimes(self.P, self.Conditions, StartPressure)))
         self.Total = len(self.Conditions) * len(self.P['Frequencies']) * self.P['ReadsPerStep']
+        # RunID: the first column of every row, the same for the whole run, appended or not, so runs can be told apart
+        # once files are combined: <FOLDER_PREFIX>_<date>_<time> of the start (RunStamp also names the background file)
+        self.RunStamp = time.strftime('%Y%m%d_%H%M%S')
+        self.RunID = f'{self.FOLDER_PREFIX}_{self.RunStamp}'
         # Every run saves its files (sweeps, spectra, Langmuir curves, Notes.txt) in its own folder: the one picked, or
-        # a new DataFrames/<FOLDER_PREFIX>_<date>_<time> (timestamped so runs never overwrite). The rows point to them
-        # from the main folder (FromMainFolder). Appending only changes which CSV the rows go in
-        self.Folder = (pathlib.Path(self.P['Folder']) if self.P.get('Folder') else
-                       DefaultDataFolder() / time.strftime(f'{self.FOLDER_PREFIX}_%Y%m%d_%H%M%S'))
+        # a new DataFrames/<RunID> (timestamped so runs never overwrite). The rows point to them from the main folder
+        # (FromMainFolder). Appending only changes which CSV the rows go in
+        self.Folder = pathlib.Path(self.P['Folder']) if self.P.get('Folder') else DefaultDataFolder() / self.RunID
         if self.P.get('AppendTo'):   # read now, so rows saved since it was picked are kept too
             self.OutputFile = pathlib.Path(self.P['AppendTo'])
             self.Previous, LastSweep = ExistingExperimentData(self.OutputFile)   # ValueError: not started
@@ -892,7 +906,6 @@ class ExperimentJob:
         self.Spectra = bool(self.P.get('Spectrometer'))
         self.EveryRead = self.Spectra and self.P.get('SpectrumEvery') == 'read'
         self.SpectraFolder = self.Folder / 'Spectra'
-        self.RunStamp = time.strftime('%Y%m%d_%H%M%S')   # names this run's background file
         if self.Spectra:
             self.IntegrationTimes = SpectrumIntegrationTimes(self.P)
             self.LastIntegrationTime = int(self.P['IntegrationTime_us'])   # where the search starts
@@ -985,7 +998,8 @@ class ExperimentJob:
             self.Current = SweepJob(Settings, self.SweepFolder / self.SweepFileName(C), Frequencies=P['Frequencies'],
                                     Arrange=lambda Hw, Row, C=C: self.ArrangeRow(Hw, Row, C), OnRead=self.OnRead,
                                     AfterStep=self.TakeSpectrum if self.Spectra and not self.EveryRead else None,
-                                    AfterRead=self.MeasureAfterRead if self.EveryRead or self.Langmuir else None)
+                                    AfterRead=self.MeasureAfterRead if self.EveryRead or self.Langmuir else None,
+                                    RunID=self.RunID)
             Hw.Log(f'{self.Title}: {Where}')
             Hw.Post('experiment', 'running', f'{Where}: sweeping...')
         if not self.Current.Tick(Hw):
@@ -1021,7 +1035,8 @@ class ExperimentJob:
 
     def ArrangeRow(self, Hw, Row, C):
         """
-        The row saved for one read: every input first, then the time and the measurements.
+        The row saved for one read: the run, every input, then the time and the measurements.
+            run           RunID: the same in every row of this run, also in the sweep files
             inputs        Sweep, Flow_sccm, PressureSetpoint_mTorr, Gas1, Gas2, Gas2_Percent,
                           DeliveredPowerSetpoint_W, Frequency_MHz, Read
             time          Time
@@ -1036,7 +1051,8 @@ class ExperimentJob:
         Row is the row the sweep made (RFFrequencySweep.py's columns).
         """
         L = Hw.Latest
-        Inputs = {'Sweep': self.SweepNumber(), 'Flow_sccm': C['Flow'], 'PressureSetpoint_mTorr': C['Pressure'],
+        Inputs = {'RunID': self.RunID,
+                  'Sweep': self.SweepNumber(), 'Flow_sccm': C['Flow'], 'PressureSetpoint_mTorr': C['Pressure'],
                   'Gas1': self.P['Gas1']['gas'], 'Gas2': self.P['Gas2']['gas'] if self.P['Gas2'] is not None else None,
                   'Gas2_Percent': C['Gas2Percent'], 'DeliveredPowerSetpoint_W': Row['DeliveredPowerSetpoint_W'],
                   'Frequency_MHz': Row['Frequency_MHz'], 'Read': Row['Read'], 'Time': Row['Time']}
@@ -1199,6 +1215,8 @@ class ExperimentJob:
         Rows = pd.DataFrame(self.Data)
         if self.Previous is not None and not self.Previous.empty:   # earlier columns first, new ones after
             Rows = pd.concat([self.Previous, Rows], ignore_index=True)
+        # RunID first, also after appended-to rows from before RunIDs (theirs stay empty)
+        Rows = Rows[['RunID', *[Column for Column in Rows.columns if Column != 'RunID']]]
         try:
             Rows.to_csv(self.OutputFile, index=False)
         except PermissionError:
@@ -1216,6 +1234,7 @@ class ExperimentJob:
         Measurement = (f"Measurements per frequency (each {AndList(['a STAT read', *WithRead])})" if WithRead
                        else 'STAT reads per frequency')
         Lines = [f"{self.Heading} started {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                 f'Run ID: {self.RunID} (the RunID column of its rows)',
                  f"Notes: {P['Notes']}",
                  f"Gas 1: {P['Gas1']['gas']} (MFC {P['Gas1']['address']}), Gas 2: {Gas2}",
                  f"Flow rates (sccm): {', '.join(f'{V:g}' for V in P['Flows'])}",
@@ -1885,7 +1904,7 @@ class Hardware(threading.Thread):
         self.Sweep = Sweep
         S = Sweep.S
         self.Log(f"Sweep: {S['StartFrequency']}-{S['StopFrequency']} MHz in {S['StepFrequency']} MHz steps at "
-                 f"{S['Power']} W delivered, {Sweep.Total} reads, saving to {Sweep.OutputFile}")
+                 f"{S['Power']} W delivered, {Sweep.Total} reads, saving to {Sweep.OutputFile}, Run ID {Sweep.RunID}")
         if Sweep.LightPlasma:
             self.Post('sweep', 'starting', f"Lighting the plasma: {S['SparkPower']} W forward at {S['SparkFrequency']} MHz...")
         else:
@@ -1937,7 +1956,7 @@ class Hardware(threading.Thread):
             self.Log('Pressure / valve set point cancelled: the experiment sets the pressure')
         self.Sweep = Experiment
         self.Log(f'{Experiment.Title}: {len(Experiment.Conditions)} sweeps, {Experiment.Total} reads, '
-                 f'saving in {Experiment.Folder}')
+                 f'saving in {Experiment.Folder}, Run ID {Experiment.RunID}')
         self.Post('experiment', 'running', 'Setting the gas...')
         self.TickSweep()   # sets the first gas now, not at the next reading
 

@@ -1654,7 +1654,8 @@ def ReadPressureVGC501(Ser):
 # Scan settings (voltage range, averaging, time resolution) are set in their software:
 # these functions can only start a scan and read back the results.
 LangmuirURL = "http://152.1.150.56:8000"   # IP and port shown in the Impedans Server dialog
-LangmuirPollPeriod = 1.0   # s between asking the server whether a scan has finished (asking every 0.25 s was too often)
+LangmuirPollPeriod = 1.0   # s between asking the server whether a scan has finished, only needed when the start request
+                           # wasn't answered (it is answered once the scan has finished). Every 0.25 s was too often
 LangmuirSettleTime = 2.0   # s to wait after a scan stops running before reading it and before starting the next one:
                            # the Impedans software analyses and plots the scan then. (Raising this and the poll
                            # period to 4 and 2 s did not stop the software closing on the second scan)
@@ -1744,18 +1745,34 @@ def _LangmuirFirstCurrent(r):
     except (KeyError, IndexError, TypeError):
         return None
 
+def _SameLangmuirCurve(a, b):
+    """True if two Current lists (or arrays) are the same curve: the scan read is still the old one."""
+    if a is None or b is None:
+        return a is None and b is None
+    try:
+        return np.array_equal(np.asarray(a, float), np.asarray(b, float), equal_nan=True)
+    except (TypeError, ValueError):
+        return a == b
+
+_NotRead = object()   # ScanLangmuir's OldCurrent when the caller hasn't read the last scan
+
 def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None,
-                 PollPeriod=LangmuirPollPeriod, SettleTime=LangmuirSettleTime, RetryWaits=LangmuirRetryWaits):
+                 PollPeriod=LangmuirPollPeriod, SettleTime=LangmuirSettleTime, RetryWaits=LangmuirRetryWaits,
+                 OldCurrent=_NotRead):
     """Start one scan with the settings selected in the Impedans software, wait for it
     to finish and return (scan, V, I) for the first position and time point.
     scan is the ParseLangmuirData dict (Vp, Ne, EEPF_kTe, ...).
     The software answers the request to start a scan only once the scan has finished,
-    and it sometimes drops that request at once without starting a scan (but stays
-    open). Then, unless a scan started anyway, it tries again after RetryWaits[0] s,
-    then RetryWaits[1] s, ... (len(RetryWaits) + 1 tries in all).
-    It asks whether the scan has finished every PollPeriod s. Once it has, it waits
-    SettleTime s for the Impedans software to analyse it before reading the results
-    (and so before any next scan starts).
+    so then it checks that once and waits SettleTime s for the Impedans software to
+    analyse the scan before reading it (and so before any next scan starts). It asks
+    whether the scan has finished every PollPeriod s only if it was still running then
+    after all, or if the request was dropped but a scan started anyway.
+    The software sometimes drops the request to start a scan at once without starting
+    a scan (but stays open). Then, unless a scan started anyway, it tries again after
+    RetryWaits[0] s, then RetryWaits[1] s, ... (len(RetryWaits) + 1 tries in all).
+    OldCurrent: the Current of the scan the server holds now, to tell a new scan from
+    it. Read from the server if not given (ScanAndCheckLangmuirData passes the last
+    scan's, so it isn't read twice).
     OnWait(): called about every 0.25 s while it waits, also for the server's
     answers (_AskLangmuir). It may raise to stop waiting (the GUI uses it for Stop,
     RF off and the reflected-power check)."""
@@ -1769,19 +1786,27 @@ def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None,
     def Ask(Method, Path, What, **Args):
         return _AskLangmuir(Method, URL, Path, What, OnWait, **Args)
 
+    def Running(r):
+        return str(r.get("scan_running")).strip().lower() == "true"
+
+    def NewScan(r):
+        return not _SameLangmuirCurve(_LangmuirFirstCurrent(r), OldCurrent)
+
     # Remember the current curve, so a new scan can be told apart from the old one
-    OldCurrent = _LangmuirFirstCurrent(Ask('GET', '/data', 'the request for the last scan').json())
+    if OldCurrent is _NotRead:
+        OldCurrent = _LangmuirFirstCurrent(Ask('GET', '/data', 'the request for the last scan').json())
 
     # Start the scan, trying again while the software drops the request (see above)
     ScanWait = max(MaxWait, LangmuirReplyWait)   # these answers can wait for a whole scan
+    Answered = False
     for Try in range(len(RetryWaits) + 1):
         try:
             Ask('POST', '/', 'the request to start a scan', ReplyWait=ScanWait, data={"scan": "true"})
+            Answered = True
             break
         except ConnectionError as e:   # dropped. A server that has gone fails the question below too
             r = Ask('GET', '/data', 'the question whether a scan started anyway', ReplyWait=ScanWait).json()
-            if (str(r.get("scan_running")).strip().lower() == "true"
-                    or _LangmuirFirstCurrent(r) != OldCurrent):
+            if Running(r) or NewScan(r):
                 break                  # it did: wait for that one
             if Try == len(RetryWaits):
                 raise ConnectionError(f'{e}, {Try + 1} times (it still answered the questions in between)') from e
@@ -1789,22 +1814,30 @@ def ScanLangmuir(URL=LangmuirURL, StartWait=10, MaxWait=120, OnWait=None,
             Wait(RetryWaits[Try])
     if Try:
         print(f'Langmuir: the scan started on try {Try + 1}')
-    Start = time.time()
-    SawRunning = False
-    while True:                                                   # wait for it to finish
-        Wait(PollPeriod)
+
+    # Answered only once the scan has finished: check that at once, so the settle below counts from its end
+    Finished = False
+    if Answered:
         r = Ask('GET', '/data', 'the question whether the scan has finished').json()
-        Running = str(r.get("scan_running")).strip().lower() == "true"
-        SawRunning = SawRunning or Running
-        # Done once it has stopped running AND this is a new scan: without the second
-        # check, a scan that hasn't started yet would hand back the previous scan's data
-        if not Running and (SawRunning or _LangmuirFirstCurrent(r) != OldCurrent):
-            break
-        Waited = time.time() - Start
-        if not SawRunning and Waited > StartWait:
-            raise TimeoutError(f"Langmuir scan did not start within {StartWait} s")
-        if Waited > MaxWait:
-            raise TimeoutError(f"Langmuir scan still running after {MaxWait} s")
+        Finished = not Running(r) and NewScan(r)
+        if not Finished:
+            print('Langmuir: the scan had not finished when the start request was answered, waiting for it')
+    if not Finished:   # wait for it to finish, asking every PollPeriod s
+        Start = time.time()
+        SawRunning = Answered and Running(r)
+        while True:
+            Wait(PollPeriod)
+            r = Ask('GET', '/data', 'the question whether the scan has finished').json()
+            SawRunning = SawRunning or Running(r)
+            # Done once it has stopped running AND this is a new scan: without the second
+            # check, a scan that hasn't started yet would hand back the previous scan's data
+            if not Running(r) and (SawRunning or NewScan(r)):
+                break
+            Waited = time.time() - Start
+            if not SawRunning and Waited > StartWait:
+                raise TimeoutError(f"Langmuir scan did not start within {StartWait} s")
+            if Waited > MaxWait:
+                raise TimeoutError(f"Langmuir scan still running after {MaxWait} s")
     Wait(SettleTime)                                              # let it finish analysing the scan
     r = Ask('GET', '/data', 'the request for the finished scan').json()   # the scan with its analysis
 
@@ -1851,8 +1884,9 @@ def ScanAndCheckLangmuirData(URL=LangmuirURL, MaxScans=10, NumAgree=3, Tolerance
     AllScans = []                               # every scan taken
     Good = []                                   # scans whose values exist and are physical
     for n in range(MaxScans):
-        try:
-            scan, V, I = ScanLangmuir(URL, OnWait=OnWait)
+        try:   # after the first, the last scan read is what the server holds: no need to read it again
+            Old = {'OldCurrent': AllScans[-1].get('Current')} if AllScans else {}
+            scan, V, I = ScanLangmuir(URL, OnWait=OnWait, **Old)
         except (ConnectionError, TimeoutError, ValueError) as e:   # say which scan it was
             Kind = next(K for K in (ConnectionError, TimeoutError, ValueError) if isinstance(e, K))
             raise Kind(f'scan {n+1}: {e}') from e
