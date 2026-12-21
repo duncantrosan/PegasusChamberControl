@@ -1,6 +1,10 @@
 # Experiment data: kept on disk, not tracked by git
 DataFrames/
 DataFiles/
+Langmuir/
+Sweeps/
+Spectra/
+
 
 # Output CSVs the control scripts write into whatever folder they run from
 output_*.csv

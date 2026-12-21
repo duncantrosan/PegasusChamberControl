@@ -36,8 +36,10 @@ What it does
       pressures, gas mix, powers, frequencies), 2 experiment specifics (STAT
       reads per frequency, waits, lighting the plasma, the Ocean Optics spectrometer
       (a spectrum at every frequency, the integration time searched as in
-      RunExperiment.py), the folder to save to, or 'Append to an existing
-      ExperimentData.csv' to add the run to an earlier one),
+      RunExperiment.py), the folder to save to, and 'Append to an existing
+      ExperimentData.csv' to add the run to an earlier one or MasterDataFrame.csv:
+      the run still saves everything in its own folder, and once it has ended
+      the GUI asks whether to append its rows now),
       3 confirmation with the time estimate. It then runs the RF frequency sweep
       at every flow, pressure (lowest first), gas mix and power, setting the gas
       and pressure itself, and saves one CSV per sweep plus one with every read.
@@ -94,6 +96,7 @@ if str(MainFolder) not in sys.path:
     sys.path.insert(0, str(MainFolder))
 
 import ast
+import os
 import math
 import queue
 import re
@@ -848,6 +851,43 @@ def ExistingExperimentData(File):
     return Rows, int(Sweeps.max()) if Sweeps.notna().any() else 0
 
 
+SAME_FILE_TEXT = ('The folder to save in already holds the ExperimentData.csv to append to, and this run would write '
+                  'its own ExperimentData.csv over it: pick another folder (or none, for a new one).')
+
+
+def SameFile(A, B):
+    """True when the paths A and B are the same file (also when written differently)."""
+    try:
+        return pathlib.Path(A).resolve() == pathlib.Path(B).resolve()
+    except OSError:
+        return False
+
+
+def AppendRun(Target, Own, RunID):
+    """
+    Add the rows of one run's own ExperimentData.csv (Own) after the rows already in Target (an earlier
+    run's ExperimentData.csv, or MasterDataFrame.csv), RunID first. Every value is copied exactly as it was
+    written (both are read as text); a column only one of them has is left empty in the other's rows.
+    Returns the number of rows added. Raises ValueError if Target already has this run's rows,
+    PermissionError if Target is open in Excel (it is then as it was).
+    """
+    Target, Own = pathlib.Path(Target), pathlib.Path(Own)
+    Earlier = pd.read_csv(Target, dtype=str, keep_default_na=False)
+    New = pd.read_csv(Own, dtype=str, keep_default_na=False)
+    if 'RunID' in Earlier.columns and (Earlier['RunID'] == RunID).any():
+        raise ValueError(f'{Target.name} already has the rows of run {RunID}')
+    Rows = pd.concat([Earlier, New], ignore_index=True).fillna('')
+    Rows = Rows[['RunID', *[Column for Column in Rows.columns if Column != 'RunID']]]
+    Temp = Target.with_name(Target.name + '.tmp')   # written whole first, so a failed save never leaves half a file
+    try:
+        Rows.to_csv(Temp, index=False)
+        os.replace(Temp, Target)
+    finally:
+        if Temp.exists():
+            Temp.unlink()
+    return len(New)
+
+
 class ExperimentJob:
     """
     The frequency sweep experiment set up in the experiment window, run by the hardware thread:
@@ -861,9 +901,10 @@ class ExperimentJob:
       4. the RF frequency sweep at this power (a SweepJob): one CSV per sweep in Sweeps/, every
          read also in ExperimentData.csv. One row per read: every input first, then the time,
          the chamber readings and the PA's (ArrangeRow).
-    With AppendTo (an earlier run's ExperimentData.csv, or MasterDataFrame.csv) the rows already in it
-    are kept and this run's rows go after them in the same file, its sweeps numbered on from the last
-    one there (in the Sweep column and the sweep file names). Its files still go in its own Folder.
+    Every run saves in its own Folder, its rows in its own ExperimentData.csv, appended or not. With
+    AppendTo (an earlier run's ExperimentData.csv, or MasterDataFrame.csv) its sweeps are numbered on
+    from the last one there (in the Sweep column and the sweep file names), and once it has ended the
+    window asks whether to add its rows after the ones in AppendTo now (AppendRun).
     Every row starts with RunID, <FOLDER_PREFIX>_<date>_<time> of the start (the new folder's name too):
     the same in all of this run's rows, appended or not, so runs can be told apart once files are combined.
     With Spectrometer, after the STAT reads of every frequency an Ocean Optics spectrum is taken
@@ -891,13 +932,17 @@ class ExperimentJob:
         self.RunID = f'{self.FOLDER_PREFIX}_{self.RunStamp}'
         # Every run saves its files (sweeps, spectra, Langmuir curves, Notes.txt) in its own folder: the one picked, or
         # a new DataFrames/<RunID> (timestamped so runs never overwrite). The rows point to them from the main folder
-        # (FromMainFolder). Appending only changes which CSV the rows go in
+        # (FromMainFolder). Its rows go in its own ExperimentData.csv there, appended or not: they are added to
+        # AppendTo only at the end, when the window asks (AppendRun)
         self.Folder = pathlib.Path(self.P['Folder']) if self.P.get('Folder') else DefaultDataFolder() / self.RunID
-        if self.P.get('AppendTo'):   # read now, so rows saved since it was picked are kept too
-            self.OutputFile = pathlib.Path(self.P['AppendTo'])
-            self.Previous, LastSweep = ExistingExperimentData(self.OutputFile)   # ValueError: not started
+        self.OutputFile = self.Folder / 'ExperimentData.csv'
+        self.AppendTo = pathlib.Path(self.P['AppendTo']) if self.P.get('AppendTo') else None
+        if self.AppendTo is not None:   # read now, for the sweep numbers to follow its last one
+            if SameFile(self.AppendTo, self.OutputFile):
+                raise ValueError(SAME_FILE_TEXT)
+            Earlier, LastSweep = ExistingExperimentData(self.AppendTo)   # ValueError: not started
+            self.Previous = len(Earlier)    # its reads now
         else:
-            self.OutputFile = self.Folder / 'ExperimentData.csv'
             self.Previous, LastSweep = None, 0
         self.FirstSweep = LastSweep + 1     # the number this run's first sweep gets
         self.SweepFolder = self.Folder / 'Sweeps'
@@ -951,7 +996,7 @@ class ExperimentJob:
         C = self.Conditions[self.Index]
         Where = f'Sweep {self.Index + 1} of {N} ({DescribeCondition(P, C)})'
         if self.Previous is not None:
-            Where += f', Sweep {self.SweepNumber()} in {self.OutputFile.name}'
+            Where += f', Sweep {self.SweepNumber()} for {self.AppendTo.name}'
         if self.State == 'next':
             Hw.Post('experiment_at', self.Index)
             if not C['NewSetting']:
@@ -1207,16 +1252,12 @@ class ExperimentJob:
                 Row['Spectrum_Background_File'] = Path
 
     def SaveData(self, Hw):
-        """Write every read to ExperimentData.csv (after each sweep and at the end; each sweep's own CSV
-        is saved after every read), after the earlier rows when appending. If the file is open in Excel
-        the save fails: it warns and carries on, the next save writes every row."""
+        """Write every read of this run to its own ExperimentData.csv (after each sweep and at the end; each
+        sweep's own CSV is saved after every read), appending or not. If the file is open in Excel the save
+        fails: it warns and carries on, the next save writes every row."""
         if not self.Data:
             return
         Rows = pd.DataFrame(self.Data)
-        if self.Previous is not None and not self.Previous.empty:   # earlier columns first, new ones after
-            Rows = pd.concat([self.Previous, Rows], ignore_index=True)
-        # RunID first, also after appended-to rows from before RunIDs (theirs stay empty)
-        Rows = Rows[['RunID', *[Column for Column in Rows.columns if Column != 'RunID']]]
         try:
             Rows.to_csv(self.OutputFile, index=False)
         except PermissionError:
@@ -1262,8 +1303,8 @@ class ExperimentJob:
                          f"every spectrum, the mean of {P['LangmuirScansToAgree']} scans agreeing within "
                          f"{P['LangmuirTolerance'] * 100:g} % (at most {P['LangmuirMaxScans']} scans). I-V curves in Langmuir/")
         if self.Previous is not None:
-            Lines.append(f'Appended to {self.OutputFile.name} after its {len(self.Previous)} earlier reads: this run is '
-                         f'Sweep {self.FirstSweep}-{self.FirstSweep + len(self.Conditions) - 1}')
+            Lines.append(f'To append to {self.AppendTo} (asked at the end), after its {self.Previous} earlier reads: '
+                         f'this run is Sweep {self.FirstSweep}-{self.FirstSweep + len(self.Conditions) - 1}')
         with open(self.Folder / 'Notes.txt', 'a', encoding='utf-8') as File:
             File.write('\n'.join(Lines) + '\n')
 
@@ -1272,10 +1313,10 @@ class ExperimentJob:
         Parts = [f'{self.Title} finished, RF off' if Why is None else f'{self.Title} stopped: {Why}']
         Reads = f"{len(self.Data)} read{'s' if len(self.Data) != 1 else ''}"
         if not self.Data:
-            Parts.append('No data saved' + (f' ({self.OutputFile.name} is as it was)' if self.Previous is not None else ''))
-        elif self.Previous is not None:
+            Parts.append('No data saved' + (f' ({self.AppendTo.name} is as it was)' if self.AppendTo is not None else ''))
+        elif self.AppendTo is not None:
             Parts.append(f'{Reads} ({self.Index} of {len(self.Conditions)} sweeps complete, from Sweep {self.FirstSweep}) '
-                         f'added to {self.OutputFile} after its {len(self.Previous)} earlier reads, files in {self.Folder}')
+                         f'saved in {self.Folder}, not yet added to {self.AppendTo.name}')
         else:
             Parts.append(f'{Reads} ({self.Index} of {len(self.Conditions)} sweeps complete) saved in {self.Folder}')
         if self.SpectrumFiles:
@@ -2009,6 +2050,9 @@ class Hardware(threading.Thread):
         except Exception as e:
             self.Log(f'{Sweep.Title}: {e}')
         self.Post(Sweep.Window, 'done', Text)
+        if getattr(Sweep, 'AppendTo', None) is not None and Sweep.Data and Sweep.OutputFile.exists():
+            # the main window asks whether to add this run's rows to the file picked with Append now
+            self.Post('experiment_append', Sweep.AppendTo, Sweep.OutputFile, Sweep.RunID, len(Sweep.Data), Sweep.Folder)
 
     # ---------- pressure-flow curves ----------
     def LoadCurves(self, File):
@@ -2491,6 +2535,42 @@ class ChamberWindow(QtWidgets.QMainWindow):
         """The window of the experiment running (or last run), which hears how it goes, or None."""
         return self.Experiments.get(self.ExperimentKind)
 
+    def AskAppend(self, Target, Own, RunID, Reads, Folder):
+        """An experiment run with Append has ended: its rows are in its own ExperimentData.csv (Own). Ask whether
+        to add them after the rows in Target (the file picked with Append) now, and do it on Yes (AppendRun).
+        Target open in Excel: say so and offer to try again."""
+        Window = self.RunningExperiment()
+        Parent = Window if Window is not None and Window.isVisible() else self
+        Box = QtWidgets.QMessageBox(Parent)
+        Box.setWindowTitle('Append this run?')
+        Box.setText(f'The experiment has ended. Append its {Reads} read{"s" * (Reads != 1)} to {Target.name} now?')
+        Box.setInformativeText(f'Run ID {RunID}\n\nAdds them after the rows in\n{Target}\n\nEither way they are '
+                               f'saved in\n{Own}')
+        Yes = Box.addButton('Yes, append', QtWidgets.QMessageBox.YesRole)
+        Box.addButton('No', QtWidgets.QMessageBox.NoRole)
+        Box.setDefaultButton(Yes)
+        while True:
+            RunDialog(Box)
+            if Box.clickedButton() != Yes:
+                Text = f'Not appended to {Target.name}: run {RunID} is only in {Own}'
+                break
+            try:
+                Added = AppendRun(Target, Own, RunID)
+                Text = f'Appended the {Added} reads of run {RunID} to {Target}'
+                break
+            except PermissionError:   # open in Excel: it is as it was
+                Box.setText(f'{Target.name} could not be saved: close it in Excel, then press Yes to try again.')
+            except Exception as e:
+                Text = f'Not appended to {Target.name} ({e}): run {RunID} is only in {Own}'
+                QtWidgets.QMessageBox.warning(Parent, 'Append this run?', Text)
+                break
+        self.LogBox.appendPlainText(f'{time.strftime("%H:%M:%S")}  {Text}')
+        try:
+            with open(pathlib.Path(Folder) / 'Notes.txt', 'a', encoding='utf-8') as File:
+                File.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {Text}\n\n")
+        except OSError:
+            pass
+
     def BuildPlots(self):
         Group = QtWidgets.QGroupBox(f'Last {PLOT_WINDOW // 60} minutes')
         Box = QtWidgets.QVBoxLayout(Group)
@@ -2638,6 +2718,8 @@ class ChamberWindow(QtWidgets.QMainWindow):
                     self.ShowPAReading(Data[0])
             elif Kind == 'target':   # a pressure set point the experiment is going to
                 self.Target = Data[0]
+            elif Kind == 'experiment_append':   # (file picked with Append, own file, RunID, reads, folder): ask now
+                QtCore.QTimer.singleShot(0, lambda Data=Data: self.AskAppend(*Data))   # after the other events
             elif Kind == 'closed':
                 self.HardwareDone = True
                 if self.Closing:
@@ -3651,8 +3733,8 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.AppendFile = None      # the ExperimentData.csv picked to add to
         self.AppendLast, self.AppendProblem = 0, ''   # its last sweep number, or what is wrong with it
         self.Append = QtWidgets.QCheckBox('Append to an existing ExperimentData.csv')
-        self.Append.setToolTip('Keep every row of an earlier run and add this run after it, its sweeps numbered on '
-                               'from the last one (DataFrameToAppend in RunExperiment.py)')
+        self.Append.setToolTip('This run still saves in its own folder; once it has ended you are asked whether to add '
+                               'its rows after the ones in this file. Its sweeps are numbered on from the last one there')
         self.Append.toggled.connect(self.AppendToggled)
         self.AppendBrowseButton = QtWidgets.QPushButton('Browse...', clicked=self.BrowseAppend)
         self.AppendBrowseButton.setToolTip('Pick the ExperimentData.csv to add this run to')
@@ -3870,13 +3952,15 @@ class ExperimentWindow(QtWidgets.QDialog):
         self.AppendLast, self.AppendProblem = 0, ''
         if self.Appending():
             try:
+                if self.Folder is not None and SameFile(self.AppendFile, self.Folder / 'ExperimentData.csv'):
+                    raise ValueError(SAME_FILE_TEXT)
                 Rows, self.AppendLast = ExistingExperimentData(self.AppendFile)
                 Info = (f'{self.AppendFile.name} has {len(Rows)} reads in sweeps up to {self.AppendLast}: they are '
-                        f'kept, and this run adds its sweeps after them, from Sweep {self.AppendLast + 1} '
-                        '(sweep files too, so none are replaced).')
+                        f'kept. This run saves in its own folder, its sweeps numbered from {self.AppendLast + 1}, '
+                        'and once it has ended you are asked whether to append its rows to this file.')
             except ValueError as e:
                 self.AppendProblem = Info = str(e)
-            self.FolderLabel.setText(f'Saves in {self.FolderText()}, adding to {self.AppendFile.name}')
+            self.FolderLabel.setText(f'Saves in {self.FolderText()}, then asks to append to {self.AppendFile.name}')
         else:
             Info = '' if self.AppendFile is None else 'Append is off: this run writes its own ExperimentData.csv.'
             self.FolderLabel.setText(f'Saves in {self.FolderText()}')
@@ -4001,14 +4085,14 @@ class ExperimentWindow(QtWidgets.QDialog):
         Lines.append('At the end, on Stop, a trip or an error: RF off'
                      + (', gas off and the valve opened (in steps).' if P['EndSafe'] else '; gas and valve left as they are.'))
         if P['AppendTo'] is not None:
-            Lines.append(f"Adds to {P['AppendTo']}: its {P['FirstSweep'] - 1} earlier sweeps are kept and this run is "
-                         f"Sweep {P['FirstSweep']}-{P['FirstSweep'] + N - 1}, its sweep files, spectra and Langmuir "
-                         f"curves in {self.FolderText()}.")
+            Lines.append(f"Saves in {self.FolderText()} (ExperimentData.csv, sweep files, spectra, Langmuir curves), "
+                         f"as Sweep {P['FirstSweep']}-{P['FirstSweep'] + N - 1}. When it has ended it asks whether to "
+                         f"append its rows to {P['AppendTo']} (its {P['FirstSweep'] - 1} earlier sweeps are kept).")
         else:
             Lines.append(f'Saves in {self.FolderText()}')
-            if self.Folder is not None and (self.Folder / 'ExperimentData.csv').exists():
-                Lines.append(f'{self.Folder.name} already has an ExperimentData.csv: it will be replaced, and sweep '
-                             f'files with the same names too (tick Append on step {self.SpecificsPage + 1} to add to it instead).')
+        if self.Folder is not None and (self.Folder / 'ExperimentData.csv').exists():
+            Lines.append(f'{self.Folder.name} already has an ExperimentData.csv: it will be replaced, and sweep '
+                         f'files with the same names too (leave the folder empty for a new one).')
         self.Info.setText('\n'.join(Lines))
 
     def Next(self):

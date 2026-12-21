@@ -17,8 +17,8 @@ The window
                    empty where it still has to be. Its columns are the x-axis values, its rows
                    every combination of the other inputs' values in the file; the rows on the graph
                    are framed. It follows the graph. Click a row to show it on the graph.
-    Under them     Graph: Diagnostic (RF, Langmuir probe, Chamber, Power supply: every value of the
-                   PA's STAT read, and any new diagnostic in the file), Parameter (the y-axis),
+    Under them     Graph: Diagnostic (RF, Langmuir probe, OES, Chamber, Power supply: every value of
+                   the PA's STAT read, and any new diagnostic in the file), Parameter (the y-axis),
                    X-axis, Curve for each (one curve for each value of an input), and Data, where
                    the points come from when a setting was measured more than once:
                        Latest data          each point from the newest measurement that has it
@@ -29,6 +29,12 @@ The window
                    deviation. A measurement is one sweep; a run is the rows with the same RunID
                    (saved since Dec 17 2026). Rows from before RunIDs are split into runs by a break
                    of more than RUN_GAP_MINUTES, a step back in time or the sweep number going down.
+                   OES: electron density and temperature fitted to the argon lines of each spectrum,
+                   and the lines (the OES_ columns, written by ArgonCrModel's OESDatabaseFit.py).
+                   'OES fit range' draws the range its fit allows (68 %) as a pale bar.
+                   Langmuir vs OES: ne or Te from both on one graph, the probe as solid lines with
+                   circles and OES as dashed lines with squares. The line under the graph gives
+                   their ratio, from the reads that have both (COMPARISONS).
 
 On the graph, hover over a point for its value, reads, sweep and time, and right-click for
     the raw files of the point's reads, e.g. its Langmuir I-V sweeps (from Langmuir_File)
@@ -121,6 +127,7 @@ BOOKKEEPING = ['RunID', 'Sweep', 'Read', 'Time', 'Point', 'Repeat']
 DIAGNOSTICS = {
     'RF': ['Gamma', 'ForwardPower_W', 'ReversePower_W'],
     'Langmuir probe': ['Langmuir_*'],
+    'OES': ['OES_Ne', 'OES_Te', 'OES_Chi2', 'OES_Scale', 'OES_*'],
     'Hairpin probe': ['Hairpin_*'],
     'RGA': ['RGA_*'],
     'TDLAS': ['TDLAS_*'],
@@ -134,6 +141,19 @@ DIAGNOSTICS = {
 }
 OTHER = 'Other'
 
+# The same quantity from two diagnostics, on one graph: name in the Diagnostic list -> pairs of columns
+# in the same unit. The first of a pair gives the axis its name
+COMPARISONS = {
+    'Langmuir vs OES': [('Langmuir_Ne', 'OES_Ne'), ('Langmuir_Te_eV', 'OES_Te')],
+}
+
+# Columns with the range a fit allows: column -> (lowest, highest) columns. They are drawn and listed with
+# their column, not as parameters of their own
+FIT_RANGES = {
+    'OES_Ne': ('OES_Ne_lo', 'OES_Ne_hi'),
+    'OES_Te': ('OES_Te_lo', 'OES_Te_hi'),
+}
+
 # Names shown for measured columns, in the lists and on the axes: column -> (name, unit). A column
 # not here is named from its own name: 'RGA_N2_Torr' -> ('RGA N2', 'Torr')
 LABELS = {
@@ -142,8 +162,12 @@ LABELS = {
     'ReversePower_W': ('Reflected power', 'W'),
     'Langmuir_Vp_V': ('Plasma potential Vp', 'V'),
     'Langmuir_Vf_V': ('Floating potential Vf', 'V'),
-    'Langmuir_Ne': ('Electron density ne', ''),        # the column name gives no unit
+    'Langmuir_Ne': ('Electron density ne', 'm⁻³'),
     'Langmuir_Te_eV': ('Electron temperature Te', 'eV'),
+    'OES_Ne': ('OES electron density ne', 'm⁻³'),
+    'OES_Te': ('OES electron temperature Te', 'eV'),
+    'OES_Chi2': ('OES fit chi²/dof (about 1: good)', ''),
+    'OES_Scale': ('OES fit scale factor', ''),
     'Pressure_Butterfly_mTorr': ('Pressure, butterfly gauge', 'mTorr'),
     'Pressure_TripleGauge_Torr': ('Pressure, triple gauge', 'Torr'),
     'ValvePosition_percent': ('Valve position', '%'),
@@ -159,9 +183,11 @@ UNITS = {'V': 'V', 'eV': 'eV', 'W': 'W', 'mW': 'mW', 'A': 'A', 'mA': 'mA', 'uA':
 # Raw files: a column with the path of a file saved for each read -> (what the file is, columns
 # marked on it with a dashed line). Any other *_File column is shown too, as '<prefix> file'.
 # A file with Voltage... and Current... columns (amperes) is drawn as I-V sweeps in mA, any other
-# as its columns against its first one
+# as its columns against its first one (a spectrum: only the one with the background subtracted, if it has it)
 RAW_FILES = {
     'Langmuir_File': ('Langmuir sweep', ['Langmuir_Vf_V', 'Langmuir_Vp_V']),
+    'Spectrum_File': ('OES spectrum file', []),
+    'Spectrum_Background_File': ('OES background file', []),
 }
 
 # Sizes
@@ -288,6 +314,9 @@ def NameAndUnit(Column):
     Detector = re.fullmatch(r'\s*\d+:\s*(\w+)\s+DetScale\s*=\s*([\d.]+)\s+Attenuator\s*=\s*', Column)
     if Detector:   # a PA STAT line such as '0:    DRVR  DetScale =  7.00   Attenuator ='
         return f'{Detector[1]} attenuator (DetScale {Detector[2]})', ''
+    ArgonLine = re.fullmatch(r'OES_sI_([\d.]+)nm', Column)
+    if ArgonLine:  # a line's intensity on the fitted model's scale
+        return f'Ar {ArgonLine[1]} nm line intensity (scaled)', 'photons m⁻³ s⁻¹'
     Gas = re.fullmatch(r'(\w+?)_Flow_sccm', Column)
     if Gas:        # an MFC's reading, e.g. Ar_Flow_sccm
         return f'{Gas[1]} flow, measured', 'sccm'
@@ -481,7 +510,9 @@ class MasterData:
                      (its run's number), _Sweep, _Read and _Visit (one measurement: a sweep of a run)
         Inputs       the input columns in the file; Numeric, the ones holding numbers
         Values       {input: its values, sorted}; None stands for an empty cell
-        Groups       {diagnostic: [its measured columns]}, in the order of the Diagnostic list
+        Groups       {diagnostic: [its measured columns]}, in the order of the Diagnostic list; a
+                     comparison (COMPARISONS) has the first column of each pair measured
+        Ranges       {column: (lowest, highest)}: the FIT_RANGES in the file
         Runs         {run number: name, e.g. 'Dec 08 13:05, sweeps 1–48'}
         FileColumns  the columns naming a raw file for each read (Langmuir_File, ...)
         HasTime      False when the file has no times: then the row order stands in for them
@@ -541,12 +572,18 @@ class MasterData:
         # Measured columns, as numbers, sorted into diagnostics. Text (file paths) and True/False
         # columns, and columns with no number yet, are left out
         Groups = {}
+        self.Ranges = {Column: Ends for Column, Ends in FIT_RANGES.items()
+                       if all(Each in Data.columns for Each in (Column, *Ends))}
+        Ends = {End for Pair in self.Ranges.values() for End in Pair}
         for Number, Column in enumerate(Data.columns):
             if Column in self.Inputs or Column in BOOKKEEPING or Column.startswith('_'):
                 continue
             if pd.api.types.is_bool_dtype(Data[Column]) or IsTrueFalse(Data[Column]):
                 continue
             Numbers = pd.to_numeric(Data[Column], errors='coerce')
+            if Column in Ends:
+                Data[Column] = Numbers
+                continue
             if Numbers.notna().sum() == 0:
                 continue
             Data[Column] = Numbers
@@ -556,6 +593,14 @@ class MasterData:
                  + sorted(Name for Name in Groups if Name not in DIAGNOSTICS and Name != OTHER)
                  + ([OTHER] if OTHER in Groups else []))
         self.Groups = {Name: [Column for _, _, Column in sorted(Groups[Name])] for Name in Order}
+        Measured = {Column for Columns in self.Groups.values() for Column in Columns}
+        for Name, Pairs in COMPARISONS.items():
+            Both = [Pair for Pair in Pairs if set(Pair) <= Measured]
+            if Both:        # in the list right after the diagnostic it compares with
+                Names = list(self.Groups)
+                Names.insert(Names.index(DiagnosticOf(Both[0][1])[0]) + 1, Name)
+                self.Groups[Name] = [First for First, _ in Both]
+                self.Groups = {Each: self.Groups[Each] for Each in Names}
         self.FileColumns = [Column for Column in Data.columns if Column.endswith('_File') and Column not in self.Inputs]
 
         self.Runs = {}
@@ -582,7 +627,7 @@ class MasterData:
         The graph's points, as SimpleNamespace(Points, Rows, Repeated):
             Points    one row per point: X, Curve (if any), Mean, Std, Reads, Sweeps (text), When
                       (newest read) and Runs (text); with Mode 'every' also Sweep, Read and _Row
-                      (its row in Rows)
+                      (its row in Rows); for a Y in Ranges also Low and High (the mean of its reads')
             Rows      the rows they come from
             Repeated  how many of the points were measured more than once
         Mode
@@ -599,6 +644,8 @@ class MasterData:
             Points['Sweep'], Points['Read'], Points['When'] = Rows['_Sweep'], Rows['_Read'], Rows['_When']
             Points['Runs'] = Rows['_Run'].map(self.Runs)
             Points['_Row'] = Rows.index
+            if Y in self.Ranges:
+                Points['Low'], Points['High'] = (Rows[End] for End in self.Ranges[Y])
             Points = Points.sort_values(Keys + ['When'], kind='stable').reset_index(drop=True)
             return SimpleNamespace(Points=Points, Rows=Rows, Repeated=0)
 
@@ -612,6 +659,8 @@ class MasterData:
                 Rows = Rows[End == Newest]
         Groups = Rows.groupby(Keys, dropna=False)
         Points = Groups[Y].agg(Mean='mean', Std='std', Reads='count')
+        if Y in self.Ranges:
+            Points['Low'], Points['High'] = (Groups[End].mean() for End in self.Ranges[Y])
         Points['Sweeps'] = Groups['_Sweep'].agg(SweepText)
         Points['When'] = Groups['_When'].max()
         Points['Runs'] = Groups['_Run'].agg(lambda Runs: '; '.join(self.Runs[Run] for Run in sorted(set(Runs))))
@@ -626,11 +675,14 @@ class MasterData:
         """The runs with Y data at the inputs in Held."""
         return {int(Run) for Run in self.Rows(Y, X, Curve, Held, 'latest')['_Run'].unique()}
 
-    def BestSettings(self, Y, X, Curve, Mode):
-        """Values for every input but X and Curve where Y has the most points (then the newest
-        data): {input: value}. None if Y has no data at all (in Mode's run)."""
+    def BestSettings(self, Y, X, Curve, Mode, Other=None):
+        """Values for every input but X and Curve where Y (and Other, if given, in the same reads) has
+        the most points (then the newest data): {input: value}. None if there is no such data at all
+        (in Mode's run)."""
         Data = self.Data
         Keep = Data[Y].notna() & Data[X].notna()
+        if Other:
+            Keep &= Data[Other].notna()
         if IsRun(Mode):
             Keep &= Data['_Run'] == Mode
         Rows = Data[Keep]
@@ -836,7 +888,7 @@ def StyleAxes(Ax):
     Ax.tick_params(color=AXIS, labelcolor=INK_2, labelsize=TICK_SIZE, length=4, width=1)
     Ax.grid(True, color=GRID, lw=0.8)
     Ax.set_axisbelow(True)
-    Ax.ticklabel_format(useOffset=False)   # 0.684, not 0.004 + 0.68
+    Ax.ticklabel_format(useOffset=False, useMathText=True)   # 0.684, not 0.004 + 0.68
 
 
 def EmptyAxes(Ax, Text):
@@ -1471,7 +1523,7 @@ class RawFileWindow(QtWidgets.QWidget):
         self.Canvas = Canvas(self.Figure)
         Inside.addWidget(NavigationToolbar2QT(self.Canvas, Panel))
         Inside.addWidget(self.Canvas, 1)
-        self.Log = QtWidgets.QCheckBox('Log scale (size of the current)', toggled=Call(self.Draw))
+        self.Log = QtWidgets.QCheckBox('Log scale (size of the values)', toggled=Call(self.Draw))
         Inside.addWidget(self.Log)
         self.Info = QtWidgets.QLabel(objectName='Caption', wordWrap=True)
         self.Info.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -1496,6 +1548,8 @@ class RawFileWindow(QtWidgets.QWidget):
             else:              # any other file: its columns against its first one
                 Numbers = Table.apply(pd.to_numeric, errors='coerce')
                 Names = list(Numbers.columns)
+                if 'BackgroundSubtracted_counts' in Names:
+                    Names = [Names[0], 'BackgroundSubtracted_counts']
                 Lines = [(Numbers.iloc[:, 0], Numbers[Name]) for Name in Names[1:]]
             for Scan, (x, y) in enumerate(Lines):
                 x = pd.to_numeric(x, errors='coerce').to_numpy(float)
@@ -1576,7 +1630,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.Filling = False        # True while lists are filled: their signals do nothing then
         self.Drawn = None           # the last graph with points: XY (its x and y), Auto (its automatic axis
                                     # ranges), Shown (as shown, e.g. zoomed), OnScreen (False under an empty graph)
-        self.Result = None          # the points (MasterData.Points)
+        self.Results = {}           # column drawn -> its points (MasterData.Points): two in a comparison
         self.TableRows = []         # the table, header first, for Copy
         self.RawWindows = []        # raw-file windows open
         self.SaveFolder = MainFolder
@@ -1590,9 +1644,9 @@ class ViewerWindow(QtWidgets.QMainWindow):
         """Forget the points and curves drawn (for hovering, right-clicks and the legend)."""
         self.HoverXY = np.empty((0, 2))     # the points drawn, in data units
         self.HoverText = []                 # their hover boxes
-        self.HoverPoint = []                # their rows in Result.Points
+        self.HoverPoint = []                # (their column, their row in its Points)
         self.HoverCurve = []                # their curve's value
-        self.CurveLines = {}                # curve value -> (x, y) of its line
+        self.CurveLines = {}                # (column, curve value) -> (x, y) of its line
         self.LegendItems = []               # (legend handle or name, curve value)
         self.TipAt = None
 
@@ -1659,6 +1713,9 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.ErrorBars = QtWidgets.QCheckBox('Error bars: spread of the reads', checked=True,
                                              toggled=Call(self.Redraw, 'zoom'))
         self.ErrorBars.setToolTip('± 1 standard deviation of the reads that make each point')
+        self.FitRange = QtWidgets.QCheckBox('OES fit range (68 %)', toggled=Call(self.Redraw, 'zoom'))
+        self.FitRange.setToolTip('A pale bar at each OES point: the densities or temperatures its fit to the argon '
+                                 'lines allows (68 %). Much wider than the spread of the reads')
         self.HoldRanges = QtWidgets.QCheckBox('Hold the axis ranges while stepping')
         self.HoldRanges.setToolTip('Keep the axes as they are when an input changes, to compare graphs '
                                    '(off: every graph fits its own data)')
@@ -1667,7 +1724,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         Checks = QtWidgets.QHBoxLayout()
         Checks.setContentsMargins(0, 8, 0, 0)
         Checks.setSpacing(28)
-        for Check in (self.ErrorBars, self.HoldRanges, self.ShowTable):
+        for Check in (self.ErrorBars, self.FitRange, self.HoldRanges, self.ShowTable):
             Checks.addWidget(Check)
         Checks.addStretch(1)
         Grid.addLayout(Checks, 2, 0, 1, 5)
@@ -1904,6 +1961,25 @@ class ViewerWindow(QtWidgets.QMainWindow):
         return (self.ParameterList.currentData(), self.XList.currentData(),
                 self.CurveList.currentData() or None, self.DataList.currentData() or 'latest')
 
+    def Columns(self):
+        """The measured columns drawn: the parameter's, and in a comparison the one it is compared with."""
+        Y = self.ParameterList.currentData()
+        Pairs = dict(COMPARISONS.get(self.DiagnosticList.currentData(), []))
+        return [Y] + ([Pairs[Y]] if Y in Pairs else [])
+
+    def YName(self, Column):
+        """A drawn column's name; in a comparison also whose it is: 'Electron density ne, OES'."""
+        Columns = self.Columns()
+        return f'{NameOf(Columns[0])}, {DiagnosticOf(Column)[0]}' if len(Columns) > 1 else NameOf(Column)
+
+    def YLabel(self, Column):
+        Unit = NameAndUnit(Column)[1]
+        return self.YName(Column) + (f' ({Unit})' if Unit else '')
+
+    def HasPoints(self):
+        """True when the graph has points (of either column, in a comparison)."""
+        return any(not Result.Points.empty for Result in self.Results.values())
+
     def DiagnosticChanged(self):
         self.FillParameters()
         self.GraphChanged()
@@ -1944,9 +2020,14 @@ class ViewerWindow(QtWidgets.QMainWindow):
         Y, X, Curve, Mode = self.Picked()
         if self.Data is None or Y is None or X is None:
             return
-        if not Always and not self.Data.Rows(Y, X, Curve, self.Held, Mode).empty:
+        Other = self.Columns()[1] if len(self.Columns()) > 1 else None
+        Rows = self.Data.Rows(Y, X, Curve, self.Held, Mode)
+        if not Always and not Rows.empty and (Other is None or Rows[Other].notna().any()):
             return
-        Best = self.Data.BestSettings(Y, X, Curve, Mode)
+        Best = self.Data.BestSettings(Y, X, Curve, Mode, Other)
+        if not Best and Other and Rows.empty:       # never measured together: at least the first
+            Other = None
+            Best = self.Data.BestSettings(Y, X, Curve, Mode)
         if not Best:
             return
         Moved = [NameOf(Column) if Column != 'Gas2_Percent' else 'Gas 2 %' for Column, Value in Best.items()
@@ -1954,8 +2035,10 @@ class ViewerWindow(QtWidgets.QMainWindow):
         for Column, Value in Best.items():
             self.Hold(Column, Value)
         if Moved and not Always:
-            self.InputNote.setText(f'{NameOf(Y)} has no data at the inputs as they were: moved '
-                                   f'{", ".join(Lowered(Name) for Name in Moved)} to where it has the most.')
+            Who, Has, It = ((f'{self.DiagnosticList.currentData()}: no reads with both', '', 'they have') if Other
+                            else (NameOf(Y), ' has no data', 'it has'))
+            self.InputNote.setText(f'{Who}{Has} at the inputs as they were: moved '
+                                   f'{", ".join(Lowered(Name) for Name in Moved)} to where {It} the most.')
             self.InputNote.show()
 
     def MarkLists(self, Y, X, Curve, Mode):
@@ -1969,17 +2052,18 @@ class ViewerWindow(QtWidgets.QMainWindow):
                     else 'a curve for each value' if Column == Curve else '')
             HasData = None
             if Present and not Role and Ready:
-                Found = D.ValuesWithData(Column, Y, X, Curve, self.Held, Mode)
+                Found = set().union(*(D.ValuesWithData(Column, Each, X, Curve, self.Held, Mode) for Each in self.Columns()))
                 HasData = [Value in Found for Value in D.Values[Column]]
             Row.Mark(Present, Role, HasData, self.Held.get(Column))
         if Ready:
-            Runs = D.RunsWithData(Y, X, Curve, self.Held)
+            Runs = set().union(*(D.RunsWithData(Each, X, Curve, self.Held) for Each in self.Columns()))
             Model = self.DataList.model()
             for Index in range(self.DataList.count()):
                 Run = self.DataList.itemData(Index)
                 if IsRun(Run):
                     Model.item(Index).setForeground(QtGui.QBrush(QtGui.QColor(INK if Run in Runs else DIM)))
         self.ErrorBars.setEnabled(Mode != 'every')
+        self.FitRange.setEnabled(Ready and any(Column in D.Ranges for Column in self.Columns()))
 
     # ---------- the graph ----------
     def Redraw(self, Keep=None):
@@ -1991,22 +2075,23 @@ class ViewerWindow(QtWidgets.QMainWindow):
         Last = self.Drawn
         if Last is not None and Last['OnScreen']:
             Last['Shown'] = (Ax.get_xlim(), Ax.get_ylim())     # as the user left them, zoomed or not
-        KeepRanges = (Last is not None and Last['XY'] == (X, Y)
+        Columns = self.Columns()
+        KeepRanges = (Last is not None and Last['XY'] == (X, Columns)
                       and (Keep == 'always' or Keep == 'zoom' and Last['Shown'] != Last['Auto']))
         Ax.clear()
         StyleAxes(Ax)
         self.ClearDrawn()
-        self.Result = None
+        self.Results = {}
         Ready = self.Data is not None and Y is not None and X is not None
         if not Ready:
             EmptyAxes(Ax, self.Problem or 'No data file: Open... picks one.')
         else:
-            self.Result = self.Data.Points(Y, X, Curve, self.Held, Mode)
-            if self.Result.Points.empty:
+            self.Results = {Column: self.Data.Points(Column, X, Curve, self.Held, Mode) for Column in Columns}
+            if not self.HasPoints():
                 EmptyAxes(Ax, f'No {Lowered(NameOf(Y))} data at these settings.\nDim values on the input sliders '
                               'and lists have no data with the other inputs as they are.')
             else:
-                self.DrawPoints(self.Result.Points, Y, X, Curve, Mode)
+                self.DrawPoints(X, Curve, Mode)
             self.Titles(Y, X, Curve, Mode)
         self.Tip = Ax.annotate('', (0, 0), xytext=(14, 14), textcoords='offset points', fontsize=NOTE_SIZE, color=INK,
                                zorder=10, visible=False, annotation_clip=False,
@@ -2014,12 +2099,12 @@ class ViewerWindow(QtWidgets.QMainWindow):
         (self.Ring,) = Ax.plot([], [], 'o', ms=15, mfc='none', mec=INK, mew=1.6, zorder=9, visible=False)
         for Artist in (self.Tip, self.Ring):
             Artist.set_in_layout(False)
-        if self.Result is not None and not self.Result.Points.empty:
+        if self.HasPoints():
             Auto = (Ax.get_xlim(), Ax.get_ylim())
             if KeepRanges:
                 Ax.set_xlim(Last['Shown'][0])
                 Ax.set_ylim(Last['Shown'][1])
-            self.Drawn = {'XY': (X, Y), 'Auto': Auto, 'Shown': (Ax.get_xlim(), Ax.get_ylim()), 'OnScreen': True}
+            self.Drawn = {'XY': (X, Columns), 'Auto': Auto, 'Shown': (Ax.get_xlim(), Ax.get_ylim()), 'OnScreen': True}
         elif Last is not None:
             Last['OnScreen'] = False    # an empty graph: the next one with points gets the last one's ranges
         self.Canvas.draw_idle()
@@ -2041,10 +2126,15 @@ class ViewerWindow(QtWidgets.QMainWindow):
         Ax = self.Ax
         Ax.set_xlabel(Label(X), color=INK_2, fontsize=AXIS_SIZE, labelpad=8)
         Ax.set_ylabel(Label(Y), color=INK_2, fontsize=AXIS_SIZE, labelpad=8)
-        Ax.set_title(f'{NameOf(Y)} vs {Lowered(NameOf(X))}', loc='left', pad=30, fontsize=TITLE_SIZE,
+        # A big or small y-axis has its power of ten above it: the titles go higher, clear of it
+        Largest = np.abs(Ax.get_ylim()).max()
+        Up = 18 if self.HasPoints() and not 1e-4 < Largest < 1e6 else 0
+        Ax.yaxis.get_offset_text().set(color=INK_2, fontsize=TICK_SIZE)
+        Compared = f': {self.DiagnosticList.currentData()}' if len(self.Columns()) > 1 else ''
+        Ax.set_title(f'{NameOf(Y)} vs {Lowered(NameOf(X))}{Compared}', loc='left', pad=30 + Up, fontsize=TITLE_SIZE,
                      fontweight='semibold', color=INK)
         Parts = self.HeldParts(X, Curve) + [ModeText(Mode, self.Data.Runs)]
-        Ax.annotate('  ·  '.join(Parts), (0, 1), xycoords='axes fraction', xytext=(0, 9),
+        Ax.annotate('  ·  '.join(Parts), (0, 1), xycoords='axes fraction', xytext=(0, 9 + Up),
                     textcoords='offset points', fontsize=NOTE_SIZE, color=INK_2, ha='left', va='bottom')
 
     def CurveColor(self, Curve, Value):
@@ -2069,68 +2159,104 @@ class ViewerWindow(QtWidgets.QMainWindow):
             Keep &= ~Matches(Frame[Curve], Value)
         return Keep
 
-    def ShownPoints(self):
-        """The points on the graph: the hidden curves' left out."""
-        if self.Result is None:
-            return None
-        Curve = self.Picked()[2]
-        return self.Result.Points[self.NotHidden(self.Result.Points, Curve)] if Curve else self.Result.Points
+    def ShownPoints(self, Column):
+        """The points of a drawn column on the graph: the hidden curves' left out."""
+        Points, Curve = self.Results[Column].Points, self.Picked()[2]
+        return Points[self.NotHidden(Points, Curve)] if Curve else Points
 
-    def DrawPoints(self, Points, Y, X, Curve, Mode):
-        Ax = self.Ax
-        Values = [None] if Curve is None else [Value for Value in self.Data.Values[Curve]
-                                               if Matches(Points[Curve], Value).any()]
+    def ShownRows(self, Column):
+        """The rows those points come from."""
+        Rows, Curve = self.Results[Column].Rows, self.Picked()[2]
+        return Rows[self.NotHidden(Rows, Curve)] if Curve else Rows
+
+    def OnCurve(self, Curve, Value):
+        """True when a drawn column has points on the curve of Value (hidden or not)."""
+        return any(Matches(Result.Points[Curve], Value).any() for Result in self.Results.values())
+
+    def DrawPoints(self, X, Curve, Mode):
+        """Draw Results. In a comparison the first column has solid lines with circles and the second dashed
+        lines with open squares; a curve has the same color in both."""
+        Ax, Columns = self.Ax, list(self.Results)
+        Compare = len(Columns) > 1
+        Values = [None] if Curve is None else [Value for Value in self.Data.Values[Curve] if self.OnCurve(Curve, Value)]
         Hidden = self.HiddenOf(Curve)
         XY, Handles, Names = [], [], []
         for Value in Values:
             Color = self.CurveColor(Curve, Value)
-            Name = None if Curve is None else ValueText(Curve, Value, Unit=True)
-            if Curve is not None and Value in Hidden:    # only its name, faded, in the legend
-                Handles.append(Line2D([], [], color=Color, marker='o', lw=2.2, ms=7, mec=SURFACE, mew=1.5, alpha=0.3))
-                Names.append(Name)
-                continue
-            Part = Points if Curve is None else Points[Matches(Points[Curve], Value)]
-            x, y = Part[X].to_numpy(float), Part['Mean'].to_numpy(float)
-            if Mode == 'every':
-                (Line,) = Ax.plot(x, y, 'o', ms=7, color=Color, mec=SURFACE, mew=1, alpha=0.9, zorder=3)
-            else:
-                Std = Part['Std'].to_numpy(float)
-                Bars = np.isfinite(Std) & (Std > 0)
-                if self.ErrorBars.isChecked() and Bars.any():
-                    Ax.errorbar(x[Bars], y[Bars], yerr=Std[Bars], fmt='none', ecolor=Color, elinewidth=1.3,
-                                capsize=3.5, alpha=0.8, zorder=2)
-                (Line,) = Ax.plot(x, y, '-o', lw=2.2, ms=7, color=Color, mec=SURFACE, mew=1.5, zorder=3,
-                                  solid_joinstyle='round', solid_capstyle='round')
-                self.CurveLines[Value] = (x, y)
-            Handles.append(Line)
-            Names.append(Name)
-            XY.extend(zip(x, y))
-            self.HoverPoint.extend(Part.index)
-            self.HoverCurve.extend([Value] * len(Part))
-            self.HoverText.extend(self.PointText(Point, Y, X, Curve, Mode) for _, Point in Part.iterrows())
-        self.HoverXY = np.array(XY, dtype=float).reshape(-1, 2)
-        if Curve is not None:
-            Legend = Ax.legend(Handles, Names, title=Label(Curve) if Curve in self.Data.Numeric else NameOf(Curve),
-                               loc='upper left', bbox_to_anchor=(1.01, 1.0), frameon=False, fontsize=NOTE_SIZE,
-                               title_fontsize=NOTE_SIZE, labelcolor=INK_2, alignment='left')
-            Legend.get_title().set_color(INK_2)
-            for Handle, Text, Value in zip(LegendHandles(Legend), Legend.get_texts(), Values):
+            if Curve is not None:       # its name in the legend (faded when hidden)
+                Handles.append(Line2D([], [], color=Color, marker='o', lw=2.2, ms=7, mec=SURFACE, mew=1.5,
+                                      ls='none' if Mode == 'every' else '-', alpha=0.3 if Value in Hidden else 1))
+                Names.append(ValueText(Curve, Value, Unit=True))
                 if Value in Hidden:
-                    Text.set_alpha(0.45)
-                for Artist in (Handle, Text):
-                    Artist.set_picker(True)
-                    self.LegendItems.append((Artist, Value))
+                    continue
+            for Number, Column in enumerate(Columns):
+                Points = self.Results[Column].Points
+                Part = Points if Curve is None else Points[Matches(Points[Curve], Value)]
+                if Part.empty:
+                    continue
+                if Compare and Curve is None:
+                    Color = SERIES[Number]
+                Style = self.SourceStyle(Number, Color)
+                x, y = Part[X].to_numpy(float), Part['Mean'].to_numpy(float)
+                if 'Low' in Part and self.FitRange.isChecked():
+                    Ax.vlines(x, Part['Low'], Part['High'], color=Color, lw=7, alpha=0.22, zorder=1.5)
+                if Mode == 'every':
+                    Ax.plot(x, y, color=Color, alpha=0.9, zorder=3, **{**Style, 'ls': 'none'})
+                else:
+                    Std = Part['Std'].to_numpy(float)
+                    Bars = np.isfinite(Std) & (Std > 0)
+                    if self.ErrorBars.isChecked() and Bars.any():
+                        Ax.errorbar(x[Bars], y[Bars], yerr=Std[Bars], fmt='none', ecolor=Color, elinewidth=1.3,
+                                    capsize=3.5, alpha=0.8, zorder=2)
+                    Ax.plot(x, y, lw=2.2, color=Color, zorder=3, solid_joinstyle='round', solid_capstyle='round', **Style)
+                    self.CurveLines[(Column, Value)] = (x, y)
+                XY.extend(zip(x, y))
+                self.HoverPoint.extend((Column, Index) for Index in Part.index)
+                self.HoverCurve.extend([Value] * len(Part))
+                self.HoverText.extend(self.PointText(Point, Column, X, Curve, Mode) for _, Point in Part.iterrows())
+        self.HoverXY = np.array(XY, dtype=float).reshape(-1, 2)
+        if Compare:     # which is which, after the curves' names
+            if Curve is not None:
+                Handles.append(Line2D([], [], ls='none'))
+                Names.append('')
+            for Number, Column in enumerate(Columns):
+                Color = INK_2 if Curve is not None else SERIES[Number]
+                Style = self.SourceStyle(Number, Color)
+                Handles.append(Line2D([], [], lw=2.2, color=Color, **({**Style, 'ls': 'none'} if Mode == 'every' else Style)))
+                Names.append(DiagnosticOf(Column)[0])
+        if Names:
+            Title = None if Curve is None else Label(Curve) if Curve in self.Data.Numeric else NameOf(Curve)
+            Legend = Ax.legend(Handles, Names, title=Title, loc='upper left', bbox_to_anchor=(1.01, 1.0), frameon=False,
+                               fontsize=NOTE_SIZE, title_fontsize=NOTE_SIZE, labelcolor=INK_2, alignment='left',
+                               handlelength=2.8 if Compare else 2)
+            Legend.get_title().set_color(INK_2)
+            if Curve is not None:
+                for Handle, Text, Value in zip(LegendHandles(Legend), Legend.get_texts(), Values):
+                    if Value in Hidden:
+                        Text.set_alpha(0.45)
+                    for Artist in (Handle, Text):
+                        Artist.set_picker(True)
+                        self.LegendItems.append((Artist, Value))
+
+    @staticmethod
+    def SourceStyle(Number, Color):
+        """Line and marker of the first (0) or second (1) column drawn."""
+        if Number == 0:
+            return dict(ls='-', marker='o', ms=7, mec=SURFACE, mew=1.5)
+        return dict(ls=(0, (3.5, 2)), marker='s', ms=7, mfc=SURFACE, mec=Color, mew=1.8)
 
     def PointText(self, Point, Y, X, Curve, Mode):
         """The hover box of a point: its x (and curve), its value, and where it comes from."""
         Lines = [f'{NameOf(X)}: {ValueText(X, Point[X], Unit=True)}']
         if Curve:
             Lines.append(f'{NameOf(Curve)}: {ValueText(Curve, Point[Curve], Unit=True)}')
-        Name, Unit = NameAndUnit(Y)
+        Name, Unit = self.YName(Y), NameAndUnit(Y)[1]
         Value = f'{Point["Mean"]:.4g}'
         if Mode != 'every' and Point['Reads'] > 1 and np.isfinite(Point['Std']):
             Value += f' ± {Point["Std"]:.2g}'
         Lines.append(f'{Name}: {Value}' + (f' {Unit}' if Unit else ''))
+        if 'Low' in Point and np.isfinite(Point['Low']) and np.isfinite(Point['High']):
+            Lines.append(f'Its fit allows {Point["Low"]:.3g} to {Point["High"]:.3g}' + (f' {Unit}' if Unit else '') + ' (68 %)')
         if Mode == 'every':
             Where = ', '.join(Text for Text in (SweepText([Point['Sweep']]),
                                                 f'read {Point["Read"]:g}' if pd.notna(Point['Read']) else '') if Text)
@@ -2151,34 +2277,56 @@ class ViewerWindow(QtWidgets.QMainWindow):
 
     def SummaryText(self, Y, X, Curve, Mode):
         """The line under the graph: how many points, and what they are made of."""
-        if self.Result is None or self.Result.Points.empty:
+        if not self.HasPoints():
             return ''
-        Points, Rows = self.ShownPoints(), self.Result.Rows
-        if Curve:
-            Rows = Rows[self.NotHidden(Rows, Curve)]
+        Points, Rows, Repeated = self.ShownPoints(Y), self.ShownRows(Y), self.Results[Y].Repeated
         N = len(Points)
         Source = ', '.join(Text for Text in (f'{len(Rows)} read{"s" * (len(Rows) != 1)}', SweepText(Rows['_Sweep'])) if Text)
         Count = f'{N} point{"s" * (N != 1)}'
-        if Mode == 'every':
+        if len(self.Results) > 1:
+            Text = self.ComparisonText(Mode)
+        elif Mode == 'every':
             Text = f'{len(Rows)} reads, each its own dot ({SweepText(Rows["_Sweep"]) or "no sweep numbers"}).'
         elif Mode == 'average':
             Text = f'{Count}, each the mean of every read at its setting ({Source}).'
-            if self.Result.Repeated:
-                Text += f' {self.Result.Repeated} of them average more than one measurement.'
+            if Repeated:
+                Text += f' {Repeated} of them average more than one measurement.'
         else:
             Run = f' in the run {self.Data.Runs[Mode]}' if IsRun(Mode) else ''
             Text = f'{Count}, each the mean of the reads of its newest measurement{Run} ({Source}).'
-            if self.Result.Repeated:
-                Text += (f' {self.Result.Repeated} of them were measured more than once: Average of all data, or a '
+            if Repeated:
+                Text += (f' {Repeated} of them were measured more than once: Average of all data, or a '
                          f'run in the Data list, shows the others.')
         if self.ErrorBars.isChecked() and Mode != 'every':
             Text += ' Error bars: ± 1 standard deviation of the reads.'
+        for Column in self.Results:
+            Ends = self.ShownPoints(Column)
+            if 'Low' in Ends and Ends['Low'].notna().any():
+                Unit = NameAndUnit(Column)[1]
+                Text += (f' The OES fits allow {Ends["Low"].min():.2g} to {Ends["High"].max():.2g} {Unit} at these points '
+                         f'(68 %{", the pale bars" if self.FitRange.isChecked() else ""}).')
         if Curve:
-            Hidden = sum(bool(Matches(self.Result.Points[Curve], Value).any()) for Value in self.HiddenOf(Curve))
+            Hidden = sum(self.OnCurve(Curve, Value) for Value in self.HiddenOf(Curve))
             if Hidden:
                 Text += (f' {Hidden} curve{"s" * (Hidden != 1)} hidden: click {"its name" if Hidden == 1 else "their names"} '
                          f'in the legend to show {"it" if Hidden == 1 else "them"} again.')
         return Text
+
+    def ComparisonText(self, Mode):
+        """How many points each column of a comparison has, and their ratio in the reads drawn that have both."""
+        First, Second = self.Results
+        A, B = (DiagnosticOf(Column)[0] for Column in (First, Second))
+        Counts = [len(self.ShownPoints(Column)) for Column in (First, Second)]
+        What = {'every': 'each read its own dot', 'average': 'each the mean of every read at its setting'}.get(
+            Mode, 'each the mean of the reads of its newest measurement')
+        Text = f'{A}: {Counts[0]} points, {B}: {Counts[1]} points, {What}.'
+        Rows = self.ShownRows(First)
+        Rows = Rows.loc[Rows.index.intersection(self.ShownRows(Second).index)]
+        Ratio = (Rows[Second] / Rows[First].where(Rows[First] > 0)).dropna()
+        if Ratio.empty:
+            return Text + ' No read here has both.'
+        return Text + (f' {B} / {A}: {Ratio.mean():.2f} on average, {Ratio.min():.2f} to {Ratio.max():.2f} '
+                       f'({len(Ratio)} read{"s" * (len(Ratio) != 1)} with both).')
 
     # ---------- hovering ----------
     def PixelRatio(self):
@@ -2246,7 +2394,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         if Event.inaxes is not self.Ax:
             return MISSING
         Mouse, Best, Found = np.array([Event.x, Event.y], float), np.inf, MISSING
-        for Value, (x, y) in self.CurveLines.items():
+        for (_, Value), (x, y) in self.CurveLines.items():
             Screen = self.Ax.transData.transform(np.column_stack([x, y]))
             Screen = Screen[np.isfinite(Screen).all(axis=1)]
             if len(Screen) == 1:
@@ -2266,13 +2414,14 @@ class ViewerWindow(QtWidgets.QMainWindow):
         """The right-click menu: for the point and curve under the mouse, then for the graph."""
         Menu = QtWidgets.QMenu(self)
         Y, X, Curve, Mode = self.Picked()
-        Ready = self.Result is not None and not self.Result.Points.empty
+        Ready = self.HasPoints()
         Index = self.PointAt(Event.x, Event.y) if Ready and Event.inaxes is self.Ax else None
         Value = self.CurveAt(Event, Index) if Ready and Curve else MISSING
         if Index is not None:
-            Point = self.Result.Points.loc[self.HoverPoint[Index]]
-            Menu.addAction(self.PointHeading(Point, Y, X, Curve)).setEnabled(False)
-            Raw = self.RawFiles(self.PointRows(Point, X, Curve, Mode))
+            Column, Number = self.HoverPoint[Index]
+            Point = self.Results[Column].Points.loc[Number]
+            Menu.addAction(self.PointHeading(Point, Column, X, Curve)).setEnabled(False)
+            Raw = self.RawFiles(self.PointRows(Point, Column, X, Curve, Mode))
             for Column, Entries in Raw.items():
                 Name = RawName(Column)
                 Text = f'Show the raw {Name}' if len(Entries) == 1 else f'Show the raw {Name}s of its {len(Entries)} reads'
@@ -2282,7 +2431,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
                 if Column not in Raw and DiagnosticOf(Column)[0] == Diagnostic:
                     Menu.addAction(f'No raw {RawName(Column)} saved for this point').setEnabled(False)
             Menu.addSeparator()
-        Hidden = [Each for Each in self.HiddenOf(Curve) if Ready and Matches(self.Result.Points[Curve], Each).any()]
+        Hidden = [Each for Each in self.HiddenOf(Curve) if Ready and self.OnCurve(Curve, Each)]
         if Value is not MISSING:
             Name = ValueText(Curve, Value, Unit=True)
             if Value in self.HiddenOf(Curve):
@@ -2302,12 +2451,12 @@ class ViewerWindow(QtWidgets.QMainWindow):
     def PointHeading(self, Point, Y, X, Curve):
         """'2410 MHz  ·  70 mTorr:  Reflection coefficient Gamma 0.684'."""
         Parts = [ValueText(X, Point[X], Unit=True)] + ([ValueText(Curve, Point[Curve], Unit=True)] if Curve else [])
-        Name, Unit = NameAndUnit(Y)
+        Name, Unit = self.YName(Y), NameAndUnit(Y)[1]
         return f'{"  ·  ".join(Parts)}:  {Name} {Point["Mean"]:.4g}' + (f' {Unit}' if Unit else '')
 
-    def PointRows(self, Point, X, Curve, Mode):
-        """The rows a point was made from."""
-        Rows = self.Result.Rows
+    def PointRows(self, Point, Column, X, Curve, Mode):
+        """The rows a point of a drawn column was made from."""
+        Rows = self.Results[Column].Rows
         if Mode == 'every':
             return Rows.loc[[Point['_Row']]]
         Keep = Matches(Rows[X], Point[X])
@@ -2395,24 +2544,32 @@ class ViewerWindow(QtWidgets.QMainWindow):
     def GraphData(self):
         """The graph's data, header first: x and y values, a y column for each curve shown (every
         read: a row per read, with its curve's value)."""
-        if self.Result is None or self.Result.Points.empty:
+        if not self.HasPoints():
             return []
         Y, X, Curve, Mode = self.Picked()
-        Points = self.ShownPoints()
+        Shown = {Column: self.ShownPoints(Column) for Column in self.Results}
 
         def Number(Value):
             return '' if pd.isna(Value) else f'{Value:.10g}'
 
-        if Curve is None or Mode == 'every':
-            Header = [Label(X)] + ([Label(Curve)] if Curve else []) + [Label(Y)]
-            Rows = [[Number(Point[X])] + ([ValueText(Curve, Point[Curve])] if Curve else []) + [Number(Point['Mean'])]
-                    for _, Point in Points.iterrows()]
-            return [Header] + Rows
-        Values = [Value for Value in self.Data.Values[Curve] if Matches(Points[Curve], Value).any()]
-        Means = {(float(Point[X]), NoneIfNan(Point[Curve])): Point['Mean'] for _, Point in Points.iterrows()}
-        Header = [Label(X)] + [f'{Label(Y)}, {ValueText(Curve, Value, Unit=True)}' for Value in Values]
-        Rows = [[Number(x)] + [Number(Means.get((x, Value), np.nan)) for Value in Values]
-                for x in sorted({float(x) for x in Points[X]})]
+        if Mode == 'every':     # a row per read, with each column's value
+            Reads = {}
+            for Column, Points in Shown.items():
+                for _, Point in Points.iterrows():
+                    Read = Reads.setdefault(Point['_Row'], {'Key': [Number(Point[X])] + ([ValueText(Curve, Point[Curve])] if Curve else []),
+                                                            'Sort': (float(Point[X]), Point['When'])})
+                    Read[Column] = Point['Mean']
+            Header = [Label(X)] + ([Label(Curve)] if Curve else []) + [self.YLabel(Column) for Column in Shown]
+            Order = Reads.values() if len(Shown) == 1 else sorted(Reads.values(), key=lambda Read: Read['Sort'])
+            return [Header] + [Read['Key'] + [Number(Read.get(Column, np.nan)) for Column in Shown] for Read in Order]
+        Values = [None] if Curve is None else [Value for Value in self.Data.Values[Curve] if any(
+            Matches(Points[Curve], Value).any() for Points in Shown.values())]
+        Means = {(Column, float(Point[X]), NoneIfNan(Point[Curve]) if Curve else None): Point['Mean']
+                 for Column, Points in Shown.items() for _, Point in Points.iterrows()}
+        Header = [Label(X)] + [self.YLabel(Column) + (f', {ValueText(Curve, Value, Unit=True)}' if Curve else '')
+                               for Value in Values for Column in Shown]
+        Rows = [[Number(x)] + [Number(Means.get((Column, x, Value), np.nan)) for Value in Values for Column in Shown]
+                for x in sorted({float(x) for Points in Shown.values() for x in Points[X]})]
         return [Header] + Rows
 
     def CopyGraphData(self):
@@ -2530,25 +2687,30 @@ class ViewerWindow(QtWidgets.QMainWindow):
     def FillTable(self):
         """The points drawn, in the table under the graph (when it is shown)."""
         self.TableRows = []
-        if not self.ShowTable.isChecked() or self.Result is None:
+        if not self.ShowTable.isChecked() or not self.Results:
             self.Table.clear()
             self.Table.setRowCount(0)
             self.Table.setColumnCount(0)
             return
         Y, X, Curve, Mode = self.Picked()
-        Header = [Label(X)] + ([Label(Curve)] if Curve else []) + [Label(Y)]
+        Compare, Ranged = len(self.Results) > 1, any(Column in self.Data.Ranges for Column in self.Results)
+        Header = ([Label(X)] + ([Label(Curve)] if Curve else []) + (['From'] if Compare else []) + [Label(Y)]
+                  + (['Fit range, low', 'high (68 %)'] if Ranged else []))
         Header += ['Sweep', 'Read', 'Time'] if Mode == 'every' else ['Std dev', 'Reads', 'Sweeps', 'Newest read']
         Rows = []
-        for _, Point in self.ShownPoints().iterrows():
-            Cells = ([ValueText(X, Point[X])] + ([ValueText(Curve, Point[Curve])] if Curve else [])
-                     + [f'{Point["Mean"]:.6g}'])
-            if Mode == 'every':
-                Cells += [Compact([Point['Sweep']]), f'{Point["Read"]:g}' if pd.notna(Point['Read']) else '',
-                          self.WhenText(Point['When'], Seconds=True)]
-            else:
-                Cells += [f'{Point["Std"]:.3g}' if np.isfinite(Point['Std']) else '', f'{int(Point["Reads"])}',
-                          Point['Sweeps'], self.WhenText(Point['When'])]
-            Rows.append(Cells)
+        for Column in self.Results:
+            for _, Point in self.ShownPoints(Column).iterrows():
+                Cells = ([ValueText(X, Point[X])] + ([ValueText(Curve, Point[Curve])] if Curve else [])
+                         + ([DiagnosticOf(Column)[0]] if Compare else []) + [f'{Point["Mean"]:.6g}'])
+                if Ranged:
+                    Cells += [f'{Point[End]:.4g}' if pd.notna(Point.get(End)) else '' for End in ('Low', 'High')]
+                if Mode == 'every':
+                    Cells += [Compact([Point['Sweep']]), f'{Point["Read"]:g}' if pd.notna(Point['Read']) else '',
+                              self.WhenText(Point['When'], Seconds=True)]
+                else:
+                    Cells += [f'{Point["Std"]:.3g}' if np.isfinite(Point['Std']) else '', f'{int(Point["Reads"])}',
+                              Point['Sweeps'], self.WhenText(Point['When'])]
+                Rows.append(Cells)
         self.TableRows = [Header] + Rows
         self.Table.clear()
         self.Table.setColumnCount(len(Header))

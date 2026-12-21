@@ -40,6 +40,16 @@ DataFolder = MainFolder / 'DataFrames'    # experiment output CSVs (not in git)
 InputFolder = MainFolder / 'InputData'    # files the code reads, e.g. calibration curves (in git)
 
 #%% MFC Control Functions
+# Status flags an Alicat adds after the gas in its reply, e.g. VOV = volumetric flow over range
+ALICAT_STATUS_FLAGS = {'ADC', 'EXH', 'HLD', 'LCK', 'MOV', 'OPL', 'OVR', 'POV', 'TMF', 'TOV', 'VOV'}
+
+def GasFromReply(Reply):
+    """The gas in an Alicat reply 'A P T Vol Flow Setpoint Gas [flags]': its last word that is not a status flag."""
+    Words = Reply.split()
+    while Words and Words[-1].upper() in ALICAT_STATUS_FLAGS:
+        Words.pop()
+    return Words[-1] if Words else ''
+
 def FindMFCs(target_gas=None, baudrate=19200, timeout=0.5):
     """
     Scan all COM ports and detect Alicat MFCs.
@@ -85,9 +95,9 @@ def FindMFCs(target_gas=None, baudrate=19200, timeout=0.5):
                         parts = response.split()
 
                         # Typical format:
-                        # A P T Vol Flow Setpoint Gas
+                        # A P T Vol Flow Setpoint Gas [status flags]
                         if len(parts) >= 7:
-                            gas = parts[-1]
+                            gas = GasFromReply(response)
 
                             if (target_gas is None) or (gas.lower() == target_gas.lower()):
                                 found_devices.append({
